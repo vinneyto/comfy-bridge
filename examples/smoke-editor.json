@@ -1,0 +1,8 @@
+{
+  "last_node_id":2,"last_link_id":1,"version":0.4,"config":{},"groups":[],"extra":{},
+  "nodes":[
+    {"id":1,"type":"EmptyImage","pos":[90,110],"size":[300,150],"flags":{},"order":0,"mode":0,"inputs":[],"outputs":[{"name":"IMAGE","type":"IMAGE","links":[1]}],"properties":{"Node name for S&R":"EmptyImage"},"widgets_values":[64,64,1,8200000]},
+    {"id":2,"type":"SaveImage","pos":[475,110],"size":[300,305],"flags":{},"order":1,"mode":0,"inputs":[{"name":"images","type":"IMAGE","link":1}],"outputs":[{"name":"images","type":"IMAGE","links":null}],"properties":{"Node name for S&R":"SaveImage"},"widgets_values":["comfy_bridge_smoke"]}
+  ],
+  "links":[[1,1,0,2,0,"IMAGE"]]
+}
