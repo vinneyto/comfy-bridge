@@ -23,6 +23,7 @@ CLIENT_ID = "comfy-bridge-native"
 CALLBACK_PORT = 8766
 CALLBACK = f"http://127.0.0.1:{CALLBACK_PORT}/callback"
 SCOPES = frozenset({"openid", "comfy_bridge_worker"})
+LOGIN_MAX_AGE = 60
 MAX_TTL = 1800
 ENDPOINTS = {"authorization_endpoint": IDP + "authorize/", "token_endpoint": IDP + "token/",
              "userinfo_endpoint": IDP + "userinfo/", "jwks_uri": ISSUER + "jwks/"}
@@ -177,7 +178,7 @@ async def browser_login(oidc, *, opener=None, port=CALLBACK_PORT, timeout=180):
         url = oidc.endpoints["authorization_endpoint"] + "?" + urlencode({
             "client_id": oidc.client_id, "redirect_uri": redirect_uri, "response_type": "code",
             "scope": " ".join(sorted(SCOPES)), "state": state, "nonce": nonce,
-            "code_challenge": challenge, "code_challenge_method": "S256", "prompt": "login", "max_age": "0",
+            "code_challenge": challenge, "code_challenge_method": "S256", "max_age": str(LOGIN_MAX_AGE),
         })
         print("Opening Authentik sign-in in your browser…", flush=True)
         open_url = opener or webbrowser.open

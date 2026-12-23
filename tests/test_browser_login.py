@@ -50,8 +50,8 @@ class BrowserLoginTests(unittest.IsolatedAsyncioTestCase):
             seen.update(parse_qs(urlsplit(authorization_url).query))
             self.assertEqual(seen["response_type"], ["code"])
             self.assertEqual(seen["code_challenge_method"], ["S256"])
-            self.assertEqual(seen["prompt"], ["login"])
-            self.assertEqual(seen["max_age"], ["0"])
+            self.assertNotIn("prompt", seen)
+            self.assertEqual(seen["max_age"], ["60"])
             self.assertNotIn("code_verifier", seen)
             redirect = seen["redirect_uri"][0]
             self.assertEqual(redirect, f"http://127.0.0.1:{callback_port}/callback")

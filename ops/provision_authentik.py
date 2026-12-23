@@ -25,7 +25,7 @@ return bool(
     and request.context.get("oauth_code_challenge_method") == "S256"
     and isinstance(challenge, str) and len(challenge) == 43
     and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" for c in challenge)
-    and request.context.get("oauth_max_age") == 0
+    and request.context.get("oauth_max_age") in (0, 60)
     and request.context.get("oauth_redirect_uri") == "http://127.0.0.1:8766/callback"
     and set(request.context.get("oauth_scopes", ())) == {"openid", "comfy_bridge_worker"}
 )
@@ -74,9 +74,12 @@ def main():
             PolicyBinding.objects.create(target=app, user=owner, order=0)
             PolicyBinding.objects.create(target=app, policy=policy, order=1, failure_result=False)
         app = Application.objects.get(slug=SLUG, provider=provider, meta_hide=True)
-        # Upgrade only the exact policy created during staging, if it is still unchanged.
-        initial = EXPRESSION.replace('    and request.context.get("oauth_max_age") == 0\n', '')
-        previous = ExpressionPolicy.objects.filter(name=POLICY, expression=initial).first()
+        # Permit the old client's stricter max_age=0 until it is replaced, and
+        # upgrade only the exact policy created by an earlier release.
+        former = EXPRESSION.replace('    and request.context.get("oauth_max_age") in (0, 60)\n',
+                                    '    and request.context.get("oauth_max_age") == 0\n')
+        initial = former.replace('    and request.context.get("oauth_max_age") == 0\n', '')
+        previous = ExpressionPolicy.objects.filter(name=POLICY, expression__in=[initial, former]).first()
         if previous is not None:
             assert list(PolicyBinding.objects.filter(policy=previous).values_list("target_id", flat=True)) == [app.pk]
             previous.expression = EXPRESSION
@@ -96,11 +99,12 @@ def main():
             "user_id", "policy_id", "enabled", "negate"))
         assert bindings == [(owner.pk, None, True, False), (None, policy.pk, True, False)]
         ctx = dict(oauth_grant_type="authorization_code", oauth_code_challenge_method="S256",
-                   oauth_code_challenge="A" * 43, oauth_redirect_uri=CALLBACK, oauth_max_age=0, oauth_scopes={"openid", SCOPE})
+                   oauth_code_challenge="A" * 43, oauth_redirect_uri=CALLBACK, oauth_max_age=60, oauth_scopes={"openid", SCOPE})
         assert policy_result(app, owner, **ctx)
+        assert policy_result(app, owner, **(ctx | {"oauth_max_age": 0}))
         for change in ({"oauth_code_challenge": None}, {"oauth_code_challenge_method": "plain"},
                        {"oauth_redirect_uri": "http://127.0.0.1:8767/callback"}, {"oauth_scopes": {"openid"}},
-                       {"oauth_max_age": None}, {"oauth_max_age": 30}):
+                       {"oauth_max_age": None}, {"oauth_max_age": 61}):
             assert not policy_result(app, owner, **(ctx | change))
         others = list(User.objects.filter(is_active=True).exclude(pk=owner.pk))
         assert others and not any(policy_result(app, user, **ctx) for user in others)
