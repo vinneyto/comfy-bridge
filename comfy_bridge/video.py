@@ -17,6 +17,10 @@ from PIL import Image
 from .common import BridgeError, MAX_VIDEO_INPUT, read_file, object_json
 
 PROFILE = (768, 432, 33, 16)
+WORKFLOW_MAX_SIDE = 1280
+WORKFLOW_SHORT_SIDE = 720
+WORKFLOW_MAX_FRAMES = 33
+WORKFLOW_MAX_FPS = 30
 OUTPUT_NODE = '114'
 EDITOR = Path(__file__).with_name('wan-vace-editor.json')
 BUNDLED_FFMPEG = {
@@ -126,10 +130,22 @@ def clip_info(raw):
     return inspect_mp4(raw)[0]
 
 
-def clean_mp4(raw):
+def workflow_video_profile(profile):
+    w, h, frames, fps = profile
+    if (type(w) is not int or type(h) is not int or type(frames) is not int
+            or type(fps) not in (int, float) or not 1 <= fps <= WORKFLOW_MAX_FPS or int(fps) != fps
+            or not 2 <= min(w, h) <= WORKFLOW_SHORT_SIDE or max(w, h) > WORKFLOW_MAX_SIDE
+            or w % 2 or h % 2 or not 1 <= frames <= WORKFLOW_MAX_FRAMES):
+        raise BridgeError('workflow MP4 requires even dimensions within 720p, 1–33 frames and integer 1–30 fps')
+    return w, h, frames, int(fps)
+
+
+def clean_mp4(raw, *, profile=PROFILE):
+    profile = workflow_video_profile(profile) if profile != PROFILE else PROFILE
     info, metadata = inspect_mp4(raw)
-    if info != PROFILE:
-        raise BridgeError('MP4 must be H.264 768x432, 33 frames, 16 fps, without audio')
+    if info != profile:
+        w, h, frames, fps = profile
+        raise BridgeError(f'MP4 must be H.264 {w}x{h}, {frames} frames, {fps} fps, without audio')
     result = bytearray(raw)
     for _, start, end in metadata:
         # Preserve offsets of all media data; replace private tags with padding.
@@ -137,9 +153,9 @@ def clean_mp4(raw):
     return bytes(result)
 
 
-def checked_decode(raw, *, normalize=False):
-    raw = clean_mp4(raw)
-    w, h, frames, fps = PROFILE
+def checked_decode(raw, *, normalize=False, profile=PROFILE, byte_limit=MAX_VIDEO_INPUT):
+    raw = clean_mp4(raw, profile=profile)
+    w, h, frames, fps = profile
     with TemporaryDirectory(prefix='comfy-bridge-vace-') as tmp:
         source, target = Path(tmp, 'in.mp4'), Path(tmp, 'out.mp4')
         source.write_bytes(raw)
@@ -156,7 +172,7 @@ def checked_decode(raw, *, normalize=False):
             if normalize:
                 argv += ['-c:v', 'libx264', '-threads', '1', '-preset', 'veryfast', '-crf', '21',
                          '-pix_fmt', 'yuv420p', '-r', str(fps), '-movflags', '+faststart',
-                         '-fs', str(MAX_VIDEO_INPUT), '-f', 'mp4', str(target)]
+                         '-fs', str(byte_limit), '-f', 'mp4', str(target)]
             else:
                 argv += ['-f', 'null', '-']
             completed = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -165,9 +181,9 @@ def checked_decode(raw, *, normalize=False):
             raise BridgeError('bounded H.264 decode failed') from None
         decoded = re.findall(rb'\[Parsed_showinfo_\d+ @ [^\]]+\] n:\s*(\d+)\s+pts:.*?\bs:(\d+)x(\d+)\b', completed.stderr)
         if [tuple(map(int, x)) for x in decoded] != [(i,w,h) for i in range(frames)]:
-            raise BridgeError('H.264 decode did not yield 33 frames at 768x432')
+            raise BridgeError(f'H.264 decode did not yield {frames} frames at {w}x{h}')
         if normalize:
-            return clean_mp4(read_file(target, MAX_VIDEO_INPUT))
+            return clean_mp4(read_file(target, byte_limit), profile=profile)
         return raw
 
 

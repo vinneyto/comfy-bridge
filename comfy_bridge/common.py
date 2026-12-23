@@ -32,11 +32,12 @@ PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", re.ASCII)
 DEPS_HEADER = "X-Comfy-Bridge-Dependencies"
 RUNTIME_MODEL_HEADER = "X-Comfy-Bridge-Runtime-Models"
 VIDEO_HEADER = "X-Comfy-Bridge-Vace"
+WORKFLOW_HEADER = "X-Comfy-Bridge-Workflow"
 MAX_VIDEO_INPUT = 4 << 20
 MAX_VIDEO_REFERENCE = 1 << 20
 DEPS_OPS = {"deps-list", "deps-install", "deps-install-model", "deps-status"}
 NO_JOB_OPS = {"ping", "capabilities", "deps-list"}
-OPS = NO_JOB_OPS | DEPS_OPS | {"submit", "vace-submit", "status", "cancel", "asset"}
+OPS = NO_JOB_OPS | DEPS_OPS | {"submit", "vace-submit", "workflow-submit", "status", "cancel", "asset"}
 WORKFLOW_TITLE = "comfy_bridge_title"
 
 
@@ -111,6 +112,10 @@ def command_json(raw):
         keys |= {"graph", "editor"}
         if not isinstance(data.get("graph"), dict) or not isinstance(data.get("editor"), dict):
             raise BridgeError("submit requires API and editor graphs")
+    if op == "workflow-submit":
+        keys |= {"graph", "media"}
+        if type(data.get("graph")) is not dict or type(data.get("media", {})) is not dict:
+            raise BridgeError("workflow-submit requires an API graph and an optional inline media object")
     if op == "vace-submit":
         keys |= {"clip", "reference", "prompt"}
         for field, limit in (("clip", MAX_VIDEO_INPUT), ("reference", MAX_VIDEO_REFERENCE)):

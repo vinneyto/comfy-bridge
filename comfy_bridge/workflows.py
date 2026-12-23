@@ -382,7 +382,14 @@ def _bound_graph(graph, order, bindings, policy):
                     result = (shape, _Shape(max(64, shape.width), max(64, shape.height)))
             case 'EmptyImage' | 'SolidMask' | 'EmptyFlux2LatentImage':
                 result = (dimensions(),)
-            case 'ImageCrop' | 'ImageScale':
+            case 'ImageCrop':
+                source = get('image')
+                nominal = dimensions(source.frames)
+                # v0.48.0 clamps the starting point, then slices (it does not pad).
+                x, y = min(inputs['x'], source.width - 1), min(inputs['y'], source.height - 1)
+                result = (replace(nominal, width=min(nominal.width, source.width - x),
+                                  height=min(nominal.height, source.height - y)),)
+            case 'ImageScale':
                 result = (dimensions(get('image').frames),)
             case 'ImageToMask' | 'Canny':
                 if node['class_type'] == 'Canny' and inputs['low_threshold'] >= inputs['high_threshold']:
@@ -437,10 +444,12 @@ def _bound_graph(graph, order, bindings, policy):
                 shape = get('samples' if 'samples' in inputs else 'pixels')
                 result = (checked(replace(shape, wan=False)),)
             case 'SaveImage':
-                checked(get('images'))
+                result = (checked(get('images')), None)
             case 'SaveVideo':
-                checked(get('video')[0])
+                result = get('video')
+                checked(result[0])
         outputs[ident] = result
+    return outputs
 
 
 def compile_workflow(
@@ -460,6 +469,12 @@ def compile_workflow(
     and emits the basename. ``installed_nodes`` optionally narrows by a
     trusted inventory; omission is static/offline validation only.
     """
+    result, output, _ = compile_workflow_profile(graph, ident, media=media, installed_nodes=installed_nodes, policy=policy)
+    return result, output
+
+
+def compile_workflow_profile(graph, ident, *, media=None, installed_nodes=None, policy=_DEFAULT_POLICY):
+    """Compile and return the nominal (width, height, frame count, fps) of its save."""
     _job(ident)
     if type(policy) is not WorkflowPolicy:
         raise BridgeError('expected a workflow policy')
@@ -501,5 +516,6 @@ def compile_workflow(
         result[key] = {'class_type': kind, 'inputs': inputs}
     if any(len(wire(candidate)) > policy.max_graph_bytes for candidate in (graph, result)):
         raise BridgeError('workflow graph size exceeds policy')
-    _bound_graph(result, _topological_order(dependencies), bindings, policy)
-    return result, saves[0]
+    output = saves[0]
+    shape, fps = _bound_graph(result, _topological_order(dependencies), bindings, policy)[output]
+    return result, output, (shape.width, shape.height, shape.frames, fps)

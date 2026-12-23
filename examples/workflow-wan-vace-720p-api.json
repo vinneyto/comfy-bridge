@@ -1,0 +1,21 @@
+{
+  "105": {"class_type":"VAELoader","inputs":{"vae_name":"wan_2.1_vae.safetensors"}},
+  "106": {"class_type":"UNETLoader","inputs":{"unet_name":"wan2.1_vace_14B_fp8_e4m3fn.safetensors","weight_dtype":"default"}},
+  "110": {"class_type":"CLIPLoader","inputs":{"clip_name":"umt5_xxl_fp16.safetensors","device":"default","type":"wan"}},
+  "114": {"class_type":"SaveVideo","inputs":{"video":["68",0]}},
+  "134": {"class_type":"LoadImage","inputs":{"image":"reference"}},
+  "144": {"class_type":"GetVideoComponents","inputs":{"video":["145",0]}},
+  "145": {"class_type":"LoadVideo","inputs":{"file":"control"}},
+  "147": {"class_type":"Canny","inputs":{"image":["144",0],"high_threshold":0.8,"low_threshold":0.4}},
+  "3": {"class_type":"KSampler","inputs":{"cfg":1,"denoise":1,"latent_image":["49",2],"model":["48",0],"negative":["49",1],"positive":["49",0],"sampler_name":"uni_pc","scheduler":"simple","seed":654654950714624,"steps":4}},
+  "48": {"class_type":"ModelSamplingSD3","inputs":{"model":["106",0],"shift":8}},
+  "49": {"class_type":"WanVaceToVideo","inputs":{"batch_size":1,"control_masks":["602",0],"control_video":["147",0],"height":720,"length":33,"negative":["7",0],"positive":["6",0],"reference_image":["134",0],"strength":1,"vae":["105",0],"width":1280}},
+  "58": {"class_type":"TrimVideoLatent","inputs":{"samples":["3",0],"trim_amount":["49",3]}},
+  "6": {"class_type":"CLIPTextEncode","inputs":{"clip":["110",0],"text":"Edit the subject only and preserve the scene and movement."}},
+  "601": {"class_type":"LoadVideo","inputs":{"file":"mask"}},
+  "602": {"class_type":"ImageToMask","inputs":{"channel":"red","image":["603",0]}},
+  "603": {"class_type":"GetVideoComponents","inputs":{"video":["601",0]}},
+  "68": {"class_type":"CreateVideo","inputs":{"fps":["144",2],"images":["8",0]}},
+  "7": {"class_type":"CLIPTextEncode","inputs":{"clip":["110",0],"text":"distortion, blur, watermark"}},
+  "8": {"class_type":"VAEDecodeTiled","inputs":{"overlap":64,"samples":["58",0],"temporal_overlap":4,"temporal_size":16,"tile_size":256,"vae":["105",0]}}
+}

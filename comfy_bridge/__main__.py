@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import base64
 import getpass
+import io
 import logging
 import secrets
 import sys
@@ -24,7 +25,9 @@ from .oidc import OIDC, RELAY, browser_login
 from .dependencies import Installer
 from .relay import Relay
 from .worker import Worker
-from .video import clean_mp4
+from .video import clean_mp4, clip_info, workflow_video_profile
+from .workflow_media import MAX_TOTAL_MEDIA, POLICY, media_limit
+from .workflows import workflow_input_filename
 
 LOCAL_RELAY = "http://127.0.0.1:8765"
 LOCAL_COMFY = "http://127.0.0.1:8188"
@@ -69,7 +72,7 @@ async def invoke(http, base, token, command):
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
     try:
         async with http.post(
-            base + "/v1/commands", headers=headers, data=raw,
+            base + "/v1/commands", headers=headers, data=io.BytesIO(raw),
             allow_redirects=False, timeout=aiohttp.ClientTimeout(total=35, connect=5),
         ) as response:
             if response.status != 200:
@@ -106,6 +109,25 @@ def build_submit(ident, graph, editor, name=None):
     return {"op": "submit", "id": ident, "graph": object_json(read_file(graph, MAX_COMMAND)), "editor": document}
 
 
+def build_workflow_submit(ident, graph_path, binds):
+    graph = object_json(read_file(graph_path, POLICY.max_graph_bytes))
+    if len(binds) > POLICY.max_media:
+        raise BridgeError("too many workflow media bindings")
+    media, total = {}, 0
+    for spec in binds:
+        binding, sep, path = spec.partition('=')
+        alias, colon, format = binding.partition(':')
+        if not (sep and colon and path) or alias in media:
+            raise BridgeError("expected a unique --media ALIAS:FORMAT=FILE")
+        workflow_input_filename(ident, alias, format)
+        raw = read_file(path, media_limit(format))
+        total += len(raw)
+        if total > MAX_TOTAL_MEDIA:
+            raise BridgeError("workflow media exceeds total byte limit")
+        media[alias] = {"format": format, "data": base64.b64encode(raw).decode("ascii")}
+    return {"op": "workflow-submit", "id": ident, "graph": graph, "media": media}
+
+
 def save_asset(result, path):
     data = result.get("data")
     if not isinstance(data, str):
@@ -119,7 +141,7 @@ def save_asset(result, path):
     if result.get("format") == "mp4":
         if Path(path).suffix.lower() != '.mp4':
             raise BridgeError("video output requires an .mp4 filename")
-        write_new(path, clean_mp4(image))
+        write_new(path, clean_mp4(image, profile=workflow_video_profile(clip_info(image))))
     elif "format" in result:
         raise BridgeError("unknown output format")
     else:
@@ -219,7 +241,8 @@ async def run(args):
             installer = Installer(args.dependency_catalog, args.models_dir, args.custom_nodes_dir,
                                   reload_catalog=args.reload_dependency_catalog,
                                   allow_runtime_models=args.allow_runtime_models) if enabled else None
-            worker = Worker(args.comfy, http, installer=installer, video_enabled=args.enable_vace)
+            worker = Worker(args.comfy, http, installer=installer, video_enabled=args.enable_vace,
+                            workflow_enabled=args.enable_workflow_submit)
             base = origin(args.relay or (LOCAL_RELAY if args.token_file else RELAY))
             await worker.probe()
             try:
@@ -247,6 +270,11 @@ async def run(args):
                 ident = ident or str(uuid4())
                 name = args.name or Path(args.editor).stem.removesuffix("-editor").replace("_", " ")
                 cmd = build_submit(ident, args.graph, args.editor, name)
+            elif op == "workflow-submit":
+                if not args.graph or args.editor or args.name:
+                    raise BridgeError("workflow-submit requires --graph; it does not accept or save editor data")
+                ident = ident or str(uuid4())
+                cmd = build_workflow_submit(ident, args.graph, args.media)
             elif op == "vace-submit":
                 if not args.clip or not args.reference or not args.prompt:
                     raise BridgeError("vace-submit requires --clip, --reference and --prompt")
@@ -272,7 +300,7 @@ async def run(args):
                         raise BridgeError("asset requires --out")
                     cmd["asset"] = args.index
             command_json(wire(cmd))
-            if op in ("submit", "deps-install", "deps-install-model", "vace-submit"):
+            if op in ("submit", "workflow-submit", "deps-install", "deps-install-model", "vace-submit"):
                 print(f"Job ID: {ident}", file=sys.stderr)
             token = access_token(args.token_file)
             previous = None
@@ -331,6 +359,7 @@ def parser():
     worker.add_argument("--models-dir", type=Path, help="local ComfyUI models root")
     worker.add_argument("--custom-nodes-dir", type=Path, help="local ComfyUI custom_nodes root")
     worker.add_argument("--enable-vace", action="store_true", help="opt in to the fixed short Wan VACE video profile")
+    worker.add_argument("--enable-workflow-submit", action="store_true", help="opt in to reviewed declarative workflow graphs")
     inspect = sub.add_parser("inspect", help="read local ComfyUI capabilities without a relay or token")
     inspect.add_argument("--comfy", default=LOCAL_COMFY)
     ctl = sub.add_parser("ctl", help="send an operator command")
@@ -340,6 +369,8 @@ def parser():
     for flag in ("id", "graph", "editor", "out"):
         ctl.add_argument("-" + flag, "--" + flag)
     ctl.add_argument("--name", help="display name for a submitted workflow (default: editor filename)")
+    ctl.add_argument("--media", action="append", default=[], metavar="ALIAS:FORMAT=FILE",
+                     help="inline png, jpeg or mp4 binding for workflow-submit (repeatable)")
     ctl.add_argument("--package", help="ID from the worker's local catalog for deps-install")
     ctl.add_argument("--model-descriptor", type=Path, help="pinned model descriptor JSON for deps-install-model")
     ctl.add_argument("--clip", type=Path, help="normalized silent H.264 MP4 for vace-submit")
