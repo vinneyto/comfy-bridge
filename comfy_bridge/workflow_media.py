@@ -5,7 +5,7 @@ import io
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .common import MAX_ASSET, MAX_VIDEO_INPUT, BridgeError, object_json, wire
 from .video import (
@@ -69,10 +69,12 @@ def normalize_still(raw, format, limit, *, expected=None):
         with Image.open(io.BytesIO(raw), formats=(pillow_format,)) as original:
             w, h = original.size
             if (not 1 <= w <= POLICY.max_width or not 1 <= h <= POLICY.max_height
-                    or w * h > POLICY.max_pixels or getattr(original, 'is_animated', False)
-                    or (expected is not None and (w, h) != expected)):
+                    or w * h > POLICY.max_pixels or getattr(original, 'is_animated', False)):
                 raise ValueError('image shape')
-            image = original.convert('RGBA' if format == 'png' else 'RGB')
+            image = ImageOps.exif_transpose(original).convert('RGBA' if format == 'png' else 'RGB')
+            w, h = image.size
+            if expected is not None and (w, h) != expected:
+                raise ValueError('image shape')
             image.info.clear()
             output = io.BytesIO()
             image.save(output, format=pillow_format, **({'quality': 94} if format == 'jpeg' else {}))

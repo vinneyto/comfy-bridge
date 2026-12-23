@@ -156,6 +156,9 @@ def clean_mp4(raw, *, profile=PROFILE):
 def checked_decode(raw, *, normalize=False, profile=PROFILE, byte_limit=MAX_VIDEO_INPUT):
     raw = clean_mp4(raw, profile=profile)
     w, h, frames, fps = profile
+    # libavcodec checks stride-aligned storage too (e.g. 720 wide may use
+    # 768). This is only an allocation ceiling; showinfo checks visible size.
+    aligned_pixels = ((w + 63) // 64 * 64) * ((h + 63) // 64 * 64)
     with TemporaryDirectory(prefix='comfy-bridge-vace-') as tmp:
         source, target = Path(tmp, 'in.mp4'), Path(tmp, 'out.mp4')
         source.write_bytes(raw)
@@ -165,7 +168,7 @@ def checked_decode(raw, *, normalize=False, profile=PROFILE, byte_limit=MAX_VIDE
             binary = bundled_ffmpeg()
             argv = [binary, '-nostdin', '-hide_banner', '-nostats', '-loglevel', 'info', '-xerror',
                     '-max_alloc', str(64 << 20), '-filter_threads', '1', '-threads', '1',
-                    '-err_detect', 'explode', '-max_pixels', str(w*h), '-protocol_whitelist', 'file',
+                    '-err_detect', 'explode', '-max_pixels', str(aligned_pixels), '-protocol_whitelist', 'file',
                     '-f', 'mov', '-enable_drefs', '0', '-use_absolute_path', '0', '-c:v', 'h264', '-i', str(source),
                     '-map', '0:v:0', '-an', '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
                     '-vf', 'showinfo=checksum=0', '-frames:v', str(frames + 1)]

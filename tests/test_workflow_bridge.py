@@ -17,6 +17,7 @@ from comfy_bridge.common import BridgeError, session
 from comfy_bridge.relay import Relay
 from comfy_bridge.video import bundled_ffmpeg, clip_info
 from comfy_bridge.worker import Worker
+from comfy_bridge.workflow_media import normalize_still, normalize_workflow_output, prepare_workflow
 from test_runtime_admin_bridge import connected
 from test_runtime_workflows import node
 
@@ -117,6 +118,35 @@ class FakeComfy:
 
 
 class WorkflowBridge(unittest.IsolatedAsyncioTestCase):
+    def test_portrait_clip_round_trip_keeps_visible_shape(self):
+        graph = {'100': node('LoadVideo', file='control'),
+                 '101': node('SaveVideo', video=['100', 0])}
+        with TemporaryDirectory() as work:
+            clip = mp4(Path(work) / 'portrait.mp4', width=720, height=1280)
+            plan = prepare_workflow({'id': str(uuid4()), 'graph': graph,
+                                     'media': {'control': {'format': 'mp4',
+                                                           'data': base64.b64encode(clip).decode()}}})
+        self.assertEqual(plan.profile, (720, 1280, 33, 16))
+        [(name, staged, mime)] = plan.uploads
+        self.assertEqual(mime, 'video/mp4')
+        self.assertEqual(clip_info(staged), plan.profile)
+        self.assertEqual(clip_info(normalize_workflow_output(staged, plan.profile)), plan.profile)
+
+    def test_jpeg_orientation_is_baked_before_metadata_removal(self):
+        original = Image.new('RGB', (64, 32), 'red')
+        original.paste('blue', (0, 0, 32, 32))
+        metadata = original.getexif()
+        metadata[274] = 6
+        raw = io.BytesIO()
+        original.save(raw, 'JPEG', exif=metadata)
+        data, dimensions = normalize_still(raw.getvalue(), 'jpeg', 128 << 10)
+        self.assertEqual((dimensions.width, dimensions.height), (32, 64))
+        with Image.open(io.BytesIO(data)) as staged:
+            self.assertEqual(staged.size, (32, 64))
+            self.assertNotIn(274, staged.getexif())
+            self.assertGreater(staged.getpixel((16, 8))[2], 200)
+            self.assertGreater(staged.getpixel((16, 56))[0], 200)
+
     async def test_real_cli_round_trip_for_masked_720p(self):
         example = Path(__file__).resolve().parents[1] / 'examples/workflow-wan-vace-720p-api.json'
         graph = json.loads(example.read_bytes())
