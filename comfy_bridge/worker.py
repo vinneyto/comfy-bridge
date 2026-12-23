@@ -12,7 +12,7 @@ from yarl import URL
 
 from .common import (
     ASSET, MAX_ASSET, MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded,
-    clean_png, command_json, graph_for_job, object_json, origin, validate_editor, wire,
+    clean_png, command_json, graph_for_job, object_json, origin, validate_editor, wire, workflow_path,
 )
 from .oidc import RELAY, TOKEN_SHAPE
 
@@ -67,7 +67,7 @@ class Worker:
         editor = wire(cmd["editor"])
         if len(editor) > MAX_COMMAND or len(payload) > MAX_COMMAND:
             raise BridgeError("graph exceeds worker limit")
-        job = Job(f"workflows/Remote/{ident}.json", output, f"image_{output.replace(':', '0')}_")
+        job = Job(workflow_path(cmd["editor"], ident), output, f"image_{output.replace(':', '0')}_")
         self.jobs[ident] = job
         result["workflow"] = job.workflow
         path = "/userdata/" + quote(job.workflow, safe="")

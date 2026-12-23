@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -28,6 +29,7 @@ NODES = {
 }
 LIMITS = {"width": 2048, "height": 2048, "batch_size": 1, "steps": 40, "resolution.megapixels": 2}
 OPS = {"ping", "submit", "status", "cancel", "asset"}
+WORKFLOW_TITLE = "comfy_bridge_title"
 
 
 class BridgeError(Exception):
@@ -115,6 +117,21 @@ def validate_editor(data):
     if (not isinstance(data, dict) or not isinstance(data.get("nodes"), list)
             or not data["nodes"] or not isinstance(data.get("links"), list)):
         raise BridgeError("expected editor JSON with nodes and links")
+
+
+def workflow_path(editor, ident):
+    extra = editor.get("extra")
+    title = extra.get(WORKFLOW_TITLE) if isinstance(extra, dict) else None
+    if not isinstance(title, str) or not title:
+        return f"workflows/Remote/{ident}.json"
+    # Normalize display text and allow only letters, numbers, and safe separators.
+    title = unicodedata.normalize("NFC", title[:256])
+    title = "".join(c if c.isalnum() or c in " _-–—" else " " for c in title)
+    title = " ".join(title.split()).strip(" _-–—")
+    title = title.encode("utf-8")[:120].decode("utf-8", errors="ignore").rstrip(" _-–—")
+    if not title:
+        return f"workflows/Remote/{ident}.json"
+    return f"workflows/Remote/{title} — {ident[:8]}.json"
 
 
 def validate_embedded(value):

@@ -49,7 +49,7 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
                 events = [json.loads(line) for line in stdout.splitlines()]
                 self.assertEqual([e["state"] for e in events], ["pending", "completed"])
                 self.assertEqual(events[-1]["saved_to"], str(out))
-                self.assertIn(f"workflows/Remote/{ident}.json", fixture.editors)
+                self.assertIn(f"workflows/Remote/Проверка Comfy Bridge — {ident[:8]}.json", fixture.editors)
                 self.assertEqual(len(fixture.prompts), 1)
                 self.assertEqual(len(fixture.downloads), 1)
                 with Image.open(out) as image:

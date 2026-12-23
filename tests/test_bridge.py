@@ -9,7 +9,7 @@ from aiohttp import WSServerHandshakeError, web
 from PIL import Image, PngImagePlugin
 
 from comfy_bridge.__main__ import invoke, serve_app
-from comfy_bridge.common import BridgeError, graph_for_job, origin, session
+from comfy_bridge.common import BridgeError, WORKFLOW_TITLE, graph_for_job, origin, session, workflow_path
 from comfy_bridge.relay import Relay
 from comfy_bridge.worker import Worker
 
@@ -40,6 +40,13 @@ def submit(job=JOB, **fields):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_title_cannot_move_workflow_outside_remote_folder(self):
+        info = {"extra": {WORKFLOW_TITLE: "../Каталог/%2f:👋"}}
+        self.assertEqual(workflow_path(info, JOB), "workflows/Remote/Каталог 2f — 11111111.json")
+        self.assertEqual(workflow_path({"extra": {WORKFLOW_TITLE: "../"}}, JOB), workflow(JOB))
+        long_title = workflow_path({"extra": {WORKFLOW_TITLE: "Я" * 256}}, JOB)
+        self.assertLessEqual(len(long_title.rsplit("/", 1)[-1].encode()), 140)
+
     def test_graph_rewrites_only_save_prefix_without_mutating_input(self):
         source = graph()
         original = deepcopy(source)
@@ -279,6 +286,17 @@ class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.comfy.states, {})
         self.assertTrue((await self.cmd(**submit())).get("error"))
         self.assertEqual(len(self.comfy.calls), 2)
+
+    async def test_named_editor_readback_stays_separate_from_job_output(self):
+        await self.start_worker()
+        document = EDITOR | {"extra": {WORKFLOW_TITLE: "FLUX 3 — Гидрокостюм — Взгляд в камеру"}}
+        expected = "workflows/Remote/FLUX 3 — Гидрокостюм — Взгляд в камеру — 11111111.json"
+        self.assertEqual(await self.cmd(**submit(editor=document)), {
+            "id": JOB, "state": "pending", "workflow": expected,
+        })
+        self.assertEqual(self.comfy.calls[:3], [("save", expected), ("read", expected), ("prompt", JOB)])
+        self.assertEqual(json.loads(self.comfy.editors[expected]), document)
+        self.assertEqual(self.comfy.prompts[0]["prompt"]["2"]["inputs"]["filename_prefix"], f"remote/{JOB}/image_2")
 
     async def test_submit_progress_duplicate_and_confined_png(self):
         await self.start_worker()

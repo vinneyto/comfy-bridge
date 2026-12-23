@@ -16,7 +16,7 @@ from aiohttp import web
 
 from . import __version__
 from .common import (
-    MAX_ASSET, MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded, clean_png,
+    MAX_ASSET, MAX_COMMAND, MAX_REPLY, TOKEN, WORKFLOW_TITLE, BridgeError, bounded, clean_png,
     command_json, loopback, object_json, origin, read_file, session, wire, write_new,
 )
 from .oidc import OIDC, RELAY, browser_login
@@ -91,9 +91,16 @@ def show(result):
     print(wire({k: v for k, v in result.items() if k != "data"}).decode(), flush=True)
 
 
-def build_submit(ident, graph, editor):
-    return {"op": "submit", "id": ident, "graph": object_json(read_file(graph, MAX_COMMAND)),
-            "editor": object_json(read_file(editor, MAX_COMMAND))}
+def build_submit(ident, graph, editor, name=None):
+    document = object_json(read_file(editor, MAX_COMMAND))
+    if name:
+        extra = document.get("extra")
+        if extra is None:
+            extra = document["extra"] = {}
+        if not isinstance(extra, dict):
+            raise BridgeError("editor JSON extra must be an object to set a workflow name")
+        extra[WORKFLOW_TITLE] = name[:256]
+    return {"op": "submit", "id": ident, "graph": object_json(read_file(graph, MAX_COMMAND)), "editor": document}
 
 
 def save_asset(result, path):
@@ -130,7 +137,7 @@ async def smoke(http, args):
                 raise BridgeError("worker did not report online")
             ident = str(uuid4())
             print(f"Job ID: {ident}", file=sys.stderr)
-            cmd = build_submit(ident, examples / "smoke-api.json", examples / "smoke-editor.json")
+            cmd = build_submit(ident, examples / "smoke-api.json", examples / "smoke-editor.json", "Проверка Comfy Bridge")
             show(checked(await invoke(http, base, op_token, cmd)))
             async with asyncio.timeout(args.wait):
                 while True:
@@ -197,7 +204,8 @@ async def run(args):
                 if not args.graph or not args.editor:
                     raise BridgeError("submit requires --graph and --editor")
                 ident = ident or str(uuid4())
-                cmd = build_submit(ident, args.graph, args.editor)
+                name = args.name or Path(args.editor).stem.removesuffix("-editor").replace("_", " ")
+                cmd = build_submit(ident, args.graph, args.editor, name)
             else:
                 cmd = {"op": "status" if op == "watch" else op}
                 if op != "ping":
@@ -242,6 +250,7 @@ def parser():
     ctl.add_argument("-op", "--op", default="ping", choices=["ping", "submit", "status", "watch", "cancel", "asset"])
     for flag in ("id", "graph", "editor", "out"):
         ctl.add_argument("-" + flag, "--" + flag)
+    ctl.add_argument("--name", help="display name for a submitted workflow (default: editor filename)")
     ctl.add_argument("-index", "--index", type=int, default=0)
     local = sub.add_parser("smoke", help="test the whole bridge against your running ComfyUI")
     local.add_argument("--comfy", default=LOCAL_COMFY)

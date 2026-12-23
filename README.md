@@ -21,7 +21,7 @@ uv sync --locked
 uv run --locked python -m comfy_bridge smoke
 ```
 
-`smoke` временно запускает relay на случайном порту `127.0.0.1`, выдаёт случайные токены в памяти, подключает worker, сохраняет редакторский граф, запускает `EmptyImage → SaveImage`, ждёт завершения и скачивает `comfy-bridge-smoke.png` (64×64). Граф останется в **Workflows → Remote → JOB_ID.json**, а relay выключится при выходе. Не нужны веса, SSH, домен или подключение к нашему VPS. Если ComfyUI слушает другой порт, передай `--comfy http://127.0.0.1:PORT`. Для повторного запуска укажи новый `--out another.png`: существующие файлы не перезаписываются. Проверка не останавливает другие задания, а новый граф может ожидать своей очереди.
+`smoke` временно запускает relay на случайном порту `127.0.0.1`, выдаёт случайные токены в памяти, подключает worker, сохраняет редакторский граф, запускает `EmptyImage → SaveImage`, ждёт завершения и скачивает `comfy-bridge-smoke.png` (64×64). Граф останется в **Workflows → Remote** под именем **Проверка Comfy Bridge** с коротким ID, а relay выключится при выходе. Не нужны веса, SSH, домен или подключение к нашему VPS. Если ComfyUI слушает другой порт, передай `--comfy http://127.0.0.1:PORT`. Для повторного запуска укажи новый `--out another.png`: существующие файлы не перезаписываются. Проверка не останавливает другие задания, а новый граф может ожидать своей очереди.
 
 ## Локальные relay, worker и ctl по отдельности
 
@@ -48,7 +48,7 @@ uv run --locked python -m comfy_bridge worker --token-file .bridge-test/worker.t
 op=.bridge-test/operator.token
 uv run --locked python -m comfy_bridge ctl --token-file "$op" --op ping
 uv run --locked python -m comfy_bridge ctl --token-file "$op" --op submit \
-  --graph examples/smoke-api.json --editor examples/smoke-editor.json
+  --graph examples/smoke-api.json --editor examples/smoke-editor.json --name "Проверка Comfy Bridge"
 # Подставь UUID из строки Job ID:
 uv run --locked python -m comfy_bridge ctl --token-file "$op" --op watch --id JOB_ID
 uv run --locked python -m comfy_bridge ctl --token-file "$op" --op asset --id JOB_ID --out result.png
@@ -56,6 +56,8 @@ uv run --locked python -m comfy_bridge ctl --token-file "$op" --op cancel --id R
 ```
 
 `watch` показывает последний прогресс сэмплера, если он есть; тест `EmptyImage` слишком прост для наблюдения прогресса и отмены. Отдельно передавай редакторский и API-экспорт одного и того же графа. Worker проверяет запись редакторского файла перед отправкой, а в API-графе заменяет путь `SaveImage` на `remote/JOB_ID/image_NODE`. Принимаются только разрешённые ноды, один выход, локальные имена моделей и встроенные JPEG/PNG. Для теста FLUX используй одну ветку. Выдача ограничена PNG, принадлежащими этому заданию. Отмена адресная, без глобального `/interrupt`.
+
+Для новых графов `ctl --op submit --name` задаёт читаемое имя; без `--name` берётся имя редакторского файла. Worker дописывает короткий ID, например `FLUX 3 — Гидрокостюм — Взгляд в камеру — 028fc3dc.json`. Имя сохраняется вместе с графом и не влияет на запуск, ID или путь к PNG. Старые графы остаются как были. Достаточно обновить worker на Mac и CLI отправителя; работающий relay обновлять не нужно.
 
 ## Границы прототипа
 
