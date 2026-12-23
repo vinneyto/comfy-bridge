@@ -1,0 +1,10 @@
+{
+  "wan-vace-14b-fp8": {
+    "kind": "model",
+    "folder": "diffusion_models",
+    "name": "wan2.1_vace_14B_fp8_e4m3fn.safetensors",
+    "url": "https://huggingface.co/Kamikaze-88/Wan2.1-VACE-14B-fp8/resolve/cf4f016c5440b184b470065605c5fe781e2d3deb/wan2.1_vace_14B_fp8_e4m3fn.safetensors",
+    "size": 17344678144,
+    "sha256": "15e1b1bbf1300ec1a81b176967012425da8668c3b89bb55b3e11cb174cc71b05"
+  }
+}
