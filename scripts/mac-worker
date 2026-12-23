@@ -1,0 +1,25 @@
+#!/bin/sh
+# Start the private ComfyUI Local worker with the owner's standard Mac layout.
+set -eu
+
+if ! command -v caffeinate >/dev/null 2>&1; then
+    printf '%s\n' 'mac-worker needs caffeinate on the Mac running ComfyUI.' >&2
+    exit 1
+fi
+
+CDPATH='' cd "$(dirname "$0")/.."
+config="$HOME/.config/comfy-bridge"
+catalog="$config/packages.json"
+(umask 077; mkdir -p "$config")
+if [ ! -e "$catalog" ] && [ ! -L "$catalog" ]; then
+    (umask 077; set -C; cat examples/wan-vace-14b-fp8-dependencies.json > "$catalog")
+fi
+
+exec caffeinate -i python -m comfy_bridge worker \
+    --enable-vace \
+    --enable-workflow-submit \
+    --allow-runtime-models \
+    --models-dir "$HOME/ComfyUI-local/models" \
+    --custom-nodes-dir "$HOME/ComfyUI-local/custom_nodes" \
+    --reload-dependency-catalog \
+    --dependency-catalog "$catalog"
