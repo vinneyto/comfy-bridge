@@ -252,7 +252,7 @@ async def run(args):
                        "reference": base64.b64encode(read_file(args.reference, MAX_VIDEO_REFERENCE)).decode("ascii"),
                        "prompt": args.prompt}
             else:
-                cmd = {"op": "status" if op == "watch" else op}
+                cmd = {"op": {"watch": "status", "deps-watch": "deps-status"}.get(op, op)}
                 if op not in NO_JOB_OPS:
                     cmd["id"] = ident
                 if op == "deps-install":
@@ -266,15 +266,39 @@ async def run(args):
             if op in ("submit", "deps-install", "vace-submit"):
                 print(f"Job ID: {ident}", file=sys.stderr)
             token = access_token(args.token_file)
+            previous = None
+            retries = 0
             while True:
-                result = await invoke(http, base, token, cmd)
+                try:
+                    result = await invoke(http, base, token, cmd)
+                except BridgeError as exc:
+                    if (op != 'deps-watch' or retries >= 24 or not str(exc).startswith(
+                            ('relay HTTP 409', 'relay HTTP 502', 'relay HTTP 503', 'relay HTTP 504', 'relay request failed'))):
+                        raise
+                    retries += 1
+                    await asyncio.sleep(5)
+                    continue
+                retries = 0
+                if op == 'deps-watch' and isinstance(result.get('progress'), dict):
+                    progress = result['progress'].copy()
+                    value, total = progress.get('value'), progress.get('max')
+                    if type(value) is int and type(total) is int and 0 <= value <= total and total > 0:
+                        progress['percent'] = 100 if value == total else min(99.9, round(100 * value / total, 1))
+                        if progress.get('phase') == 'downloading':
+                            now = time.monotonic()
+                            if previous is not None and value > previous[0] and now > previous[1]:
+                                speed = (value - previous[0]) / (now - previous[1])
+                                progress['bytes_per_second'] = round(speed)
+                                progress['eta_seconds'] = round((total - value) / speed)
+                            previous = (value, now)
+                        result = result | {'progress': progress}
                 if op == "asset" and not result.get("error"):
                     save_asset(result, args.out)
                 show(result)
                 checked(result)
-                if op != "watch" or result.get("state") not in {"pending", "in_progress"}:
+                if op not in {'watch', 'deps-watch'} or result.get("state") not in {"pending", "in_progress"}:
                     return
-                await asyncio.sleep(1)
+                await asyncio.sleep(5 if op == 'deps-watch' else 1)
 
 
 def parser():
@@ -301,7 +325,7 @@ def parser():
     ctl = sub.add_parser("ctl", help="send an operator command")
     ctl.add_argument("-relay", "--relay", default=LOCAL_RELAY)
     ctl.add_argument("-token-file", "--token-file")
-    ctl.add_argument("-op", "--op", default="ping", choices=sorted(OPS | {"watch"}))
+    ctl.add_argument("-op", "--op", default="ping", choices=sorted(OPS | {"watch", "deps-watch"}))
     for flag in ("id", "graph", "editor", "out"):
         ctl.add_argument("-" + flag, "--" + flag)
     ctl.add_argument("--name", help="display name for a submitted workflow (default: editor filename)")

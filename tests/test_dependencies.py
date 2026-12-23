@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import stat
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -73,7 +74,7 @@ class DependencyTests(unittest.IsolatedAsyncioTestCase):
     async def perform(self, installer, package, data):
         # Exercise the real staging/validation/publish code, substituting only the source
         # transport. Production URL/redirect policy has separate tests.
-        async def content(_http, item, stream):
+        async def content(_http, item, stream, _progress):
             stream.write(data)
         installer.download = content
         return await installer.install(None, package)
@@ -150,19 +151,31 @@ class DependencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_transport_keeps_download_outside_round_trip(self):
         data = b'verified blob'
         installer = self.installer({'test': catalog_entry('model', data)})
-        started, release = asyncio.Event(), asyncio.Event()
+        sent, middle, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         calls = []
-        async def download(_http, item, stream):
-            calls.append(item)
-            started.set()
+        async def payload(request):
+            calls.append(request.path)
+            response = web.StreamResponse(headers={'Content-Length': str(len(data))})
+            await response.prepare(request)
+            await response.write(data[:4])
+            sent.set()
+            await middle.wait()
+            await response.write(data[4:8])
             await release.wait()
-            stream.write(data)
-        installer.download = download
+            await response.write(data[8:])
+            await response.write_eof()
+            return response
+        app = web.Application()
+        app.router.add_get('/weights', payload)
         op, worker_token = '1'*64, '2'*64
         relay = Relay(op, worker_token)
-        async with session() as http, serve_app(relay.app) as base:
+        async with session() as http, serve_app(relay.app) as base, serve_app(app) as source:
+            policy = patch('comfy_bridge.dependencies.safe_url', return_value=URL(source+'/weights'))
+            policy.start()
+            self.addCleanup(policy.stop)
             worker = Worker('http://127.0.0.1:8188', http, installer=installer)
             serve = asyncio.create_task(worker.serve(base, worker_token, monitor_progress=False))
+            watch = None
             try:
                 async with asyncio.timeout(3):
                     while not relay.peer or not relay.peer.ready:
@@ -176,27 +189,51 @@ class DependencyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('catalog', invalid['error'])
                 receipt = await invoke(http, base, op, cmd)
                 self.assertEqual(receipt['state'], 'in_progress')
-                await asyncio.wait_for(started.wait(), 1)
+                await asyncio.wait_for(sent.wait(), 1)
                 with self.assertRaises(BridgeError):
                     await invoke(http, base, worker_token, cmd)
-                pending = await invoke(http, base, op, {'op':'deps-status','id':ident})
+                async with asyncio.timeout(2):
+                    while True:
+                        pending = await invoke(http, base, op, {'op':'deps-status','id':ident})
+                        if pending.get('progress', {}).get('value') == 4 or 'progress' not in pending:
+                            break
+                        await asyncio.sleep(.01)
                 self.assertEqual(pending['state'], 'in_progress')
+                self.assertEqual(pending.get('progress'), {'value':4, 'max':len(data), 'phase':'downloading'})
                 replay = await invoke(http, base, op, cmd)
                 self.assertEqual(replay, pending)
                 busy = await invoke(http, base, op, cmd | {'id':str(uuid4())})
                 self.assertIn('already running', busy['error'])
+                token_file = self.root/'operator.token'
+                token_file.write_text(op)
+                watch = await asyncio.create_subprocess_exec(
+                    sys.executable, '-m', 'comfy_bridge', 'ctl', '--token-file', str(token_file),
+                    '--relay', base, '--op', 'deps-watch', '--id', ident,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                row = await asyncio.wait_for(watch.stdout.readline(), 3)
+                self.assertTrue(row, await watch.stderr.read() if not row else '')
+                self.assertEqual(json.loads(row)['progress']['percent'], 30.8)
+                middle.set()
+                row = await asyncio.wait_for(watch.stdout.readline(), 8)
+                intermediate = json.loads(row)['progress']
+                self.assertEqual(intermediate['value'], 8)
+                self.assertEqual(intermediate['percent'], 61.5)
+                self.assertGreater(intermediate['eta_seconds'], 0)
                 release.set()
-                async with asyncio.timeout(3):
-                    while True:
-                        final = await invoke(http, base, op, {'op':'deps-status','id':ident})
-                        if final['state'] != 'in_progress': break
-                        await asyncio.sleep(.01)
+                out, err = await asyncio.wait_for(watch.communicate(), 8)
+                self.assertEqual(watch.returncode, 0, err)
+                final = json.loads(out.splitlines()[-1])
                 self.assertEqual(final['state'], 'completed')
                 self.assertEqual(final['outcome'], 'installed')
+                self.assertEqual(final['progress']['percent'], 100)
                 self.assertEqual(len(calls), 1)
                 self.assertEqual((self.models/'loras/weights.safetensors').read_bytes(), data)
             finally:
+                middle.set()
                 release.set()
+                if watch is not None and watch.returncode is None:
+                    watch.kill()
+                    await watch.communicate()
                 await worker.finish_dependencies()
                 serve.cancel()
                 await asyncio.gather(serve, return_exceptions=True)
@@ -264,7 +301,7 @@ class DependencyTests(unittest.IsolatedAsyncioTestCase):
         installer = self.installer({'test': catalog_entry('model', blob)})
         previous = self.root / 'old-models'
 
-        async def download(_http, item, stream):
+        async def download(_http, item, stream, _progress):
             self.models.rename(previous)
             (self.models / 'loras').mkdir(parents=True)
             stream.write(blob)
@@ -310,7 +347,7 @@ class DependencyTests(unittest.IsolatedAsyncioTestCase):
         target = self.nodes / 'test-nodes'
         directory = []
 
-        async def download(_http, item, stream):
+        async def download(_http, item, stream, _progress):
             target.mkdir()
             directory.append(target.stat())
             stream.write(blob)

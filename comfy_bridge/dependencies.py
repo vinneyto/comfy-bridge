@@ -33,6 +33,10 @@ BLOCKED_NODE_FILES = {'install.py', 'prestartup_script.py', 'setup.py', 'setup.c
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
+def ignore_progress(phase, size):
+    pass
+
+
 def safe_url(value, kind):
     hosts = MODEL_HOSTS if kind == 'model' else {'codeload.github.com'}
     try:
@@ -246,7 +250,7 @@ class Installer:
         return [{'id': key, 'kind': v.kind, 'name': v.name, 'size': v.size}
                 for key, v in sorted(self.packages.items())]
 
-    async def download(self, http, item, stream):
+    async def download(self, http, item, stream, progress=ignore_progress):
         url = safe_url(item.url, item.kind)
         timeout = aiohttp.ClientTimeout(total=None, connect=25, sock_read=90)
         async with asyncio.timeout(7200):
@@ -265,12 +269,13 @@ class Installer:
                         if received > item.size:
                             raise BridgeError('download exceeds its pinned size')
                         stream.write(chunk)
+                        progress('downloading', received)
                     if received != item.size:
                         raise BridgeError('download is incomplete')
                     return
             raise BridgeError('upstream redirect limit exceeded')
 
-    async def install(self, http, key):
+    async def install(self, http, key, *, progress=ignore_progress):
         item = self.packages[key]
         root = self.models if item.kind == 'model' else self.nodes
         folders = (item.folder,) if item.folder else ()
@@ -279,7 +284,7 @@ class Installer:
                 if not os.path.samestat(os.fstat(root_fd), self.root_ids[root]):
                     raise BridgeError('approved directory changed; restart after checking local paths')
                 with directory_fd(folders, start=root_fd, create=True) as parent_fd:
-                    return await self.install_at(http, item, root, parent_fd)
+                    return await self.install_at(http, item, root, parent_fd, progress)
         except (NotADirectoryError, FileNotFoundError) as exc:
             raise BridgeError('approved directory changed or is not a real directory') from exc
 
@@ -291,7 +296,7 @@ class Installer:
             if not same_root or not same_parent:
                 raise BridgeError('approved directory changed; restart after checking local paths')
 
-    async def install_at(self, http, item, root, parent_fd):
+    async def install_at(self, http, item, root, parent_fd, progress):
         current = existing(item.name, parent_fd)
         if current is not None:
             if (item.kind == 'model' and stat.S_ISREG(current.st_mode)
@@ -311,7 +316,9 @@ class Installer:
             try:
                 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                 with os.fdopen(os.open('payload.partial', flags, 0o600, dir_fd=scratch_fd), 'wb') as stream:
-                    await self.download(http, item, stream)
+                    progress('downloading', 0)
+                    await self.download(http, item, stream, progress)
+                progress('verifying', item.size)
                 if not await local_io(matches_file, 'payload.partial', scratch_fd, item):
                     raise BridgeError('download size or checksum does not match the catalog')
                 if item.kind == 'node':

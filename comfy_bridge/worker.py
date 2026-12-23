@@ -54,8 +54,13 @@ class Worker:
             await self.dependency_task
 
     async def install_dependency(self, receipt):
+        total = self.installer.packages[receipt['package']].size
+
+        def progress(phase, value):
+            receipt['progress'] = {'phase': phase, 'value': value, 'max': total}
+
         try:
-            outcome = await self.installer.install(self.http, receipt["package"])
+            outcome = await self.installer.install(self.http, receipt["package"], progress=progress)
         except BridgeError as exc:
             receipt.update(state="failed", error=str(exc))
         except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
@@ -67,6 +72,7 @@ class Worker:
             LOG.error("Dependency install failed unexpectedly: %s", type(exc).__name__)
             receipt.update(state="failed", error="package could not be installed")
         else:
+            progress('completed', total)
             receipt.update(state="completed", outcome=outcome)
 
     def dependency_command(self, cmd):
@@ -93,7 +99,8 @@ class Worker:
                 raise BridgeError("a package install is already running")
             if len(self.dependency_jobs) >= 256:
                 raise BridgeError("dependency job limit reached; restart worker after transfers finish")
-            receipt.update(package=key, state="in_progress")
+            receipt.update(package=key, state="in_progress", progress={
+                'phase': 'preparing', 'value': 0, 'max': self.installer.packages[key].size})
             self.dependency_jobs[ident] = receipt
             self.dependency_task = asyncio.create_task(self.install_dependency(receipt))
         except BridgeError as exc:
