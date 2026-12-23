@@ -1,4 +1,4 @@
-"""Opt-in installation of immutable packages from an owner-controlled Mac catalog."""
+"""Worker-local admission and installation policy for immutable ComfyUI packages."""
 
 import asyncio
 import ctypes
@@ -13,7 +13,9 @@ import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import aiohttp
 from yarl import URL
@@ -24,6 +26,7 @@ from .common import BridgeError, MODEL, PACKAGE, object_json, read_file
 MAX_MODEL = 33 << 30
 MAX_ARCHIVE = 64 << 20
 MAX_EXPANDED = 128 << 20
+MAX_CATALOG = 128 << 10
 MODEL_SOURCE = re.compile(r'/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/resolve/[0-9a-f]{40}/[A-Za-z0-9_./-]+\.safetensors', re.ASCII)
 NODE_SOURCE = re.compile(r'/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/zip/[0-9a-f]{40}', re.ASCII)
 MODEL_HOSTS = {'huggingface.co', 'cdn-lfs.huggingface.co', 'cdn-lfs-us-1.hf.co',
@@ -53,7 +56,7 @@ def safe_url(value, kind):
         raise BridgeError('package URL or redirect is outside the approved HTTPS sources') from None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class Package:
     kind: str
     url: str
@@ -220,7 +223,9 @@ def unpack(scratch_fd):
 
 
 class Installer:
-    def __init__(self, path, models, nodes):
+    """Static by default; hot callers should admit once and queue the returned package."""
+
+    def __init__(self, path, models, nodes, *, reload_catalog=False, allow_runtime_models=False):
         self.models = Path(models).resolve(strict=True) if models is not None else None
         self.nodes = Path(nodes).resolve(strict=True) if nodes is not None else None
         if (self.models is not None and not self.models.is_dir()
@@ -235,20 +240,85 @@ class Installer:
             for ancestor in (other, *other.parents)
         ):
             raise BridgeError('install roots must be distinct and not nested')
-        raw = object_json(read_file(path, 128 << 10))
-        if not 0 < len(raw) <= 128 or any(not PACKAGE.fullmatch(key) for key in raw):
+        self._reload_catalog = reload_catalog
+        self._allow_runtime_models = allow_runtime_models is True
+        if self._allow_runtime_models and self.models is None:
+            raise BridgeError('runtime model admission requires an explicit model root')
+        if path is None and (self._reload_catalog or not self._allow_runtime_models):
+            raise BridgeError('dependency install requires an explicit local catalog')
+        self._catalog_path = Path(path).absolute() if path is not None else None
+        initial = self._read_catalog()
+        self._packages = None if self._reload_catalog else initial
+        self._admitted = WeakValueDictionary()
+
+    def _read_catalog(self):
+        if self._catalog_path is None:
+            return MappingProxyType({})
+        try:
+            if self._reload_catalog:
+                # The owner can replace the existing file atomically. Read a single
+                # bounded snapshot; never follow a replacement symlink or block on a FIFO.
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                fd = os.open(self._catalog_path, flags)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise BridgeError('local package catalog must be a regular file')
+                    with os.fdopen(fd, 'rb', closefd=False) as file:
+                        data = file.read(MAX_CATALOG + 1)
+                finally:
+                    os.close(fd)
+                if len(data) > MAX_CATALOG:
+                    raise BridgeError('local package catalog exceeds size limit')
+            else:
+                data = read_file(self._catalog_path, MAX_CATALOG)
+            raw = object_json(data)
+        except OSError:
+            raise BridgeError('local package catalog could not be read') from None
+        if (len(raw) > 128 or (not raw and not self._reload_catalog)
+                or any(not PACKAGE.fullmatch(key) for key in raw)):
             raise BridgeError('invalid local catalog size or package ID')
-        self.packages = {k: entry(v) for k, v in raw.items()}
-        targets = {(v.kind, v.folder, v.name.casefold()) for v in self.packages.values()}
-        if len(targets) != len(self.packages):
+        packages = {key: entry(spec) for key, spec in raw.items()}
+        targets = {(v.kind, v.folder, v.name.casefold()) for v in packages.values()}
+        if len(targets) != len(packages):
             raise BridgeError('duplicate destination in local catalog')
         if any((v.kind == 'model' and self.models is None) or (v.kind == 'node' and self.nodes is None)
-               for v in self.packages.values()):
+               for v in packages.values()):
             raise BridgeError('local catalog requires an explicit root for each enabled package kind')
+        return MappingProxyType(packages)
+
+    @property
+    def packages(self):
+        """Catalog snapshot for inspection; use admit() to retain a package for a job."""
+        return self._read_catalog() if self._reload_catalog else self._packages
 
     def list(self):
         return [{'id': key, 'kind': v.kind, 'name': v.name, 'size': v.size}
                 for key, v in sorted(self.packages.items())]
+
+    def _remember(self, item):
+        # Identity (not equality) binds admission to this installer without
+        # keeping unloaded snapshots or finished jobs alive.
+        self._admitted[id(item)] = item
+        return item
+
+    def admit(self, key):
+        """Pin a locally granted package from the current catalog for a job."""
+        packages = self.packages
+        item = packages.get(key) if isinstance(key, str) else None
+        if item is None:
+            raise BridgeError('package is not in the local catalog')
+        return self._remember(item)
+
+    def admit_model(self, spec):
+        """Admit an opt-in model descriptor, never a custom node or root override."""
+        if not self._allow_runtime_models:
+            raise BridgeError('runtime model admission is disabled on this worker')
+        if self._reload_catalog:
+            self._read_catalog()  # A broken configured catalog closes new admission.
+        snapshot = spec.copy() if isinstance(spec, dict) else None
+        if snapshot is None or snapshot.get('kind') != 'model':
+            raise BridgeError('runtime package descriptors must be for models')
+        return self._remember(entry(snapshot))
 
     async def download(self, http, item, stream, progress=ignore_progress):
         url = safe_url(item.url, item.kind)
@@ -276,7 +346,12 @@ class Installer:
             raise BridgeError('upstream redirect limit exceeded')
 
     async def install(self, http, key, *, progress=ignore_progress):
-        item = self.packages[key]
+        return await self.install_admitted(http, self.admit(key), progress=progress)
+
+    async def install_admitted(self, http, item, *, progress=ignore_progress):
+        """Install the exact admitted package without consulting the catalog again."""
+        if not isinstance(item, Package) or self._admitted.get(id(item)) is not item:
+            raise BridgeError('package was not admitted by this installer')
         root = self.models if item.kind == 'model' else self.nodes
         folders = (item.folder,) if item.folder else ()
         try:
