@@ -13,6 +13,7 @@ from comfy_bridge.dependencies import Installer
 from comfy_bridge.relay import Relay
 from comfy_bridge.worker import Worker
 from test_dependencies import archive, catalog_entry
+from test_runtime_dependencies import safetensors
 
 
 @contextlib.asynccontextmanager
@@ -46,7 +47,7 @@ class RuntimeDependenciesBridge(unittest.IsolatedAsyncioTestCase):
             catalog.write_text(json.dumps({'owner-zip': catalog_entry('node', blob)}))
             installer = Installer(catalog, models, nodes, reload_catalog=True, allow_runtime_models=True)
             release = asyncio.Event()
-            model = b'test model fixture'
+            model = safetensors()
 
             async def download(_http, item, stream, progress):
                 await release.wait()

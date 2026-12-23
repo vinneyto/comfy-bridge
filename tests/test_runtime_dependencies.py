@@ -16,6 +16,11 @@ def model(data=b'weights', *, name='weights.safetensors', revision='a' * 40, **c
                 url=url, folder='loras', name=name) | changes
 
 
+def safetensors(header=b'{"weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}', data=b'\0' * 4):
+    header += b' ' * (-len(header) % 8)
+    return len(header).to_bytes(8, 'little') + header + data
+
+
 def node():
     return dict(kind='node', size=1, sha256='0' * 64, name='test-node',
                 url='https://codeload.github.com/example/nodes/zip/' + 'b' * 40)
@@ -184,10 +189,10 @@ class RuntimeDependencyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_runtime_model_install_checks_bytes_and_never_overwrites(self):
         installer = Installer(None, self.models, self.nodes, allow_runtime_models=True)
-        data = b'weights'
+        data = safetensors()
         admitted = installer.admit_model(model(data))
         target = self.models / 'loras/weights.safetensors'
-        received = b'WRONG!!'
+        received = b'X' * len(data)
 
         async def download(_http, item, stream, _report):
             self.assertIs(item, admitted)
@@ -207,3 +212,99 @@ class RuntimeDependencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target.read_bytes(), b'owner file')
         self.assertEqual(list(target.parent.iterdir()), [target])
         self.assertEqual(list(self.nodes.iterdir()), [])
+
+    async def test_runtime_rejects_hash_matching_invalid_safetensors_without_publication(self):
+        installer = Installer(None, self.models, self.nodes, allow_runtime_models=True)
+        target = self.models / 'loras/weights.safetensors'
+        record = b'{"dtype":"F32","shape":[1],"data_offsets":[0,4]}'
+        cases = {
+            'not safetensors': b'version https://git-lfs.github.com/spec/v1\n',
+            'short length': b'\x08\x00',
+            'oversized header': safetensors(b'{}' + b' ' * (8 << 20), b''),
+            'truncated header': (16).to_bytes(8, 'little') + b'{"t":',
+            'truncated data': safetensors()[:-1],
+            'trailing data': safetensors() + b'\0',
+            'malformed JSON': safetensors(b'{"weight":'),
+            'not an object': safetensors(b'[]', b''),
+            'invalid UTF-8': safetensors(b'{"\xff":' + record + b'}'),
+            'unpaired surrogate': safetensors(br'{"\ud800":' + record + b'}'),
+            'duplicate tensor': safetensors(b'{"t":' + record + b',"t":' + record + b'}'),
+            'duplicate tensor field': safetensors(b'{"t":{"dtype":"I8",' + record[1:] + b'}'),
+            'duplicate metadata': safetensors(b'{"__metadata__":{"x":"1","x":"2"}}', b''),
+            'nonstring metadata': safetensors(b'{"__metadata__":{"x":1}}', b''),
+            'leading whitespace': safetensors(b' {"t":' + record + b'}'),
+            'nonspace padding': safetensors(b'{"t":' + record + b'}\n'),
+            'unknown dtype': safetensors(b'{"t":' + record.replace(b'F32', b'FP32') + b'}'),
+            'boolean shape': safetensors(b'{"t":' + record.replace(b'[1]', b'[true]') + b'}'),
+            'negative shape': safetensors(b'{"t":' + record.replace(b'[1]', b'[-1]') + b'}'),
+            'fractional shape': safetensors(b'{"t":' + record.replace(b'[1]', b'[1.0]') + b'}'),
+            'huge shape': safetensors(b'{"t":' + record.replace(b'[1]', b'[9223372036854775808,2]') + b'}'),
+            'overflowing empty shape': safetensors(b'{"t":{"dtype":"F32","shape":[0,4294967296,4294967296],'
+                                                   b'"data_offsets":[0,0]}}', b''),
+            'shape size mismatch': safetensors(b'{"t":' + record.replace(b'[1]', b'[2]') + b'}'),
+            'boolean offset': safetensors(b'{"t":' + record.replace(b'[0,4]', b'[false,4]') + b'}'),
+            'negative zero offset': safetensors(b'{"t":' + record.replace(b'[0,4]', b'[-0,4]') + b'}'),
+            'reversed offsets': safetensors(b'{"t":' + record.replace(b'[0,4]', b'[4,0]') + b'}'),
+            'offset gap': safetensors(b'{"t":' + record.replace(b'[0,4]', b'[1,5]') + b'}', b'\0' * 5),
+            'overlapping offsets': safetensors(b'{"a":' + record + b',"b":'
+                                             + record.replace(b'[0,4]', b'[2,6]') + b'}', b'\0' * 6),
+        }
+        for label, blob in cases.items():
+            with self.subTest(case=label):
+                async def download(_http, _item, stream, _progress):
+                    stream.write(blob)
+
+                installer.download = download
+                try:
+                    with self.assertRaisesRegex(BridgeError, 'invalid Safetensors'):
+                        await installer.install_admitted(None, installer.admit_model(model(blob)))
+                    self.assertEqual(list(target.parent.iterdir()), [])
+                finally:
+                    target.unlink(missing_ok=True)  # Keep the next case independent even on failure.
+
+    async def test_runtime_accepts_wan_fp8_scalars_metadata_and_empty_tensor(self):
+        installer = Installer(None, self.models, self.nodes, allow_runtime_models=True)
+        data = safetensors(b'{"wan.weight":{"dtype":"F8_E4M3","shape":[2],"data_offsets":[2,4]},'
+                           b'"scalar":{"dtype":"F8_E5M2","shape":[],"data_offsets":[1,2]},'
+                           b'"empty":{"dtype":"BF16","shape":[0,2],"data_offsets":[1,1]},'
+                           b'"bias":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},'
+                           b'"__metadata__":{"format":"pt"}}')
+
+        async def download(_http, _item, stream, _progress):
+            stream.write(data)
+
+        installer.download = download
+        admitted = installer.admit_model(model(data))
+        self.assertEqual(await installer.install_admitted(None, admitted), 'installed')
+        self.assertEqual(await installer.install_admitted(None, admitted), 'present')
+        self.assertEqual((self.models / 'loras/weights.safetensors').read_bytes(), data)
+
+    async def test_runtime_rejects_existing_invalid_bytes_but_equal_catalog_package_remains_present(self):
+        installer = Installer(self.catalog, self.models, self.nodes, reload_catalog=True, allow_runtime_models=True)
+        data = b'weights'  # Matches the owner-approved catalog hash, but not the runtime format policy.
+        target = self.models / 'loras/weights.safetensors'
+        target.parent.mkdir()
+        target.write_bytes(data)
+        local, runtime = installer.admit('first'), installer.admit_model(model(data))
+        self.assertEqual(local, runtime)
+        self.assertEqual(await installer.install_admitted(None, local), 'present')
+        with self.assertRaisesRegex(BridgeError, 'invalid Safetensors'):
+            await installer.install_admitted(None, runtime)
+        self.assertEqual(list(target.parent.iterdir()), [target])
+        self.assertEqual(target.read_bytes(), data)
+
+    async def test_runtime_refuses_to_publish_a_replacement_staging_inode(self):
+        installer = Installer(None, self.models, None, allow_runtime_models=True)
+        data = safetensors()
+        parent = self.models / 'loras'
+
+        async def download(_http, _item, stream, _progress):
+            stream.write(data)
+            staged = next(parent.glob('.comfy-bridge-*.disabled/payload.partial'))
+            staged.rename(staged.with_name('original'))
+            staged.write_bytes(data)
+
+        installer.download = download
+        with self.assertRaisesRegex(BridgeError, 'staging entry changed'):
+            await installer.install_admitted(None, installer.admit_model(model(data)))
+        self.assertEqual(list(parent.iterdir()), [])

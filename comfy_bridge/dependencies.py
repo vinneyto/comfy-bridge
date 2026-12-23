@@ -22,6 +22,7 @@ from yarl import URL
 
 from .capabilities import MODEL_FOLDERS
 from .common import BridgeError, MODEL, PACKAGE, object_json, read_file
+from .safetensors_format import verify_safetensors
 
 MAX_MODEL = 33 << 30
 MAX_ARCHIVE = 64 << 20
@@ -103,11 +104,30 @@ def existing(name, directory):
         return None
 
 
-def matches_file(name, directory, item):
+def same_file_version(current, expected):
+    return (current is not None and os.path.samestat(current, expected)
+            and (current.st_size, current.st_mtime_ns, current.st_ctime_ns)
+            == (expected.st_size, expected.st_mtime_ns, expected.st_ctime_ns))
+
+
+def verified_payload(stream, item, runtime_model, expected=None):
+    current = os.fstat(stream.fileno())
+    if (not stat.S_ISREG(current.st_mode) or current.st_size != item.size
+            or (expected is not None and not same_file_version(current, expected))):
+        return None
+    stream.seek(0)
+    if hashlib.file_digest(stream, 'sha256').hexdigest() != item.sha256:
+        return None
+    if runtime_model:
+        verify_safetensors(stream, current.st_size)
+        if not same_file_version(os.fstat(stream.fileno()), current):
+            return None
+    return current
+
+
+def matches_file(name, directory, item, runtime_model, current):
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory), 'rb') as f:
-        current = os.fstat(f.fileno())
-        return (stat.S_ISREG(current.st_mode) and current.st_size == item.size
-                and hashlib.file_digest(f, 'sha256').hexdigest() == item.sha256)
+        return verified_payload(f, item, runtime_model, current if runtime_model else None) is not None
 
 
 @contextmanager
@@ -250,6 +270,7 @@ class Installer:
         initial = self._read_catalog()
         self._packages = None if self._reload_catalog else initial
         self._admitted = WeakValueDictionary()
+        self._runtime_admitted = WeakValueDictionary()
 
     def _read_catalog(self):
         if self._catalog_path is None:
@@ -303,10 +324,12 @@ class Installer:
         return [{'id': key, 'kind': v.kind, 'name': v.name, 'size': v.size}
                 for key, v in sorted(self.packages.items())]
 
-    def _remember(self, item):
+    def _remember(self, item, *, runtime_model=False):
         # Identity (not equality) binds admission to this installer without
-        # keeping unloaded snapshots or finished jobs alive.
-        self._admitted[id(item)] = item
+        # keeping unloaded snapshots or finished jobs alive. Track provenance
+        # separately even when a runtime model equals a catalog package.
+        admissions = self._runtime_admitted if runtime_model else self._admitted
+        admissions[id(item)] = item
         return item
 
     def admit(self, key):
@@ -326,7 +349,7 @@ class Installer:
         snapshot = spec.copy() if isinstance(spec, dict) else None
         if snapshot is None or snapshot.get('kind') != 'model':
             raise BridgeError('runtime package descriptors must be for models')
-        return self._remember(entry(snapshot))
+        return self._remember(entry(snapshot), runtime_model=True)
 
     async def download(self, http, item, stream, progress=ignore_progress):
         url = safe_url(item.url, item.kind)
@@ -358,7 +381,10 @@ class Installer:
 
     async def install_admitted(self, http, item, *, progress=ignore_progress):
         """Install the exact admitted package without consulting the catalog again."""
-        if not isinstance(item, Package) or self._admitted.get(id(item)) is not item:
+        if not isinstance(item, Package):
+            raise BridgeError('package was not admitted by this installer')
+        runtime_model = self._runtime_admitted.get(id(item)) is item
+        if not runtime_model and self._admitted.get(id(item)) is not item:
             raise BridgeError('package was not admitted by this installer')
         root = self.models if item.kind == 'model' else self.nodes
         folders = (item.folder,) if item.folder else ()
@@ -367,7 +393,7 @@ class Installer:
                 if not os.path.samestat(os.fstat(root_fd), self.root_ids[root]):
                     raise BridgeError('approved directory changed; restart after checking local paths')
                 with directory_fd(folders, start=root_fd, create=True) as parent_fd:
-                    return await self.install_at(http, item, root, parent_fd, progress)
+                    return await self.install_at(http, item, root, parent_fd, progress, runtime_model)
         except (NotADirectoryError, FileNotFoundError) as exc:
             raise BridgeError('approved directory changed or is not a real directory') from exc
 
@@ -379,13 +405,15 @@ class Installer:
             if not same_root or not same_parent:
                 raise BridgeError('approved directory changed; restart after checking local paths')
 
-    async def install_at(self, http, item, root, parent_fd, progress):
+    async def install_at(self, http, item, root, parent_fd, progress, runtime_model):
         current = existing(item.name, parent_fd)
         if current is not None:
             if (item.kind == 'model' and stat.S_ISREG(current.st_mode)
-                    and await local_io(matches_file, item.name, parent_fd, item)):
+                    and await local_io(matches_file, item.name, parent_fd, item, runtime_model, current)):
                 self.require_current(root, item, parent_fd)
-                if same_at(item.name, parent_fd, current):
+                readback = existing(item.name, parent_fd)
+                if (same_file_version(readback, current) if runtime_model
+                        else readback is not None and os.path.samestat(readback, current)):
                     return 'present'
             raise BridgeError('existing destination will not be overwritten')
         space = item.size + (MAX_EXPANDED if item.kind == 'node' else 0)
@@ -397,35 +425,43 @@ class Installer:
         with directory_fd((temp,), start=parent_fd) as scratch_fd:
             scratch = os.fstat(scratch_fd)
             try:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                with os.fdopen(os.open('payload.partial', flags, 0o600, dir_fd=scratch_fd), 'wb') as stream:
+                flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                with os.fdopen(os.open('payload.partial', flags, 0o600, dir_fd=scratch_fd), 'w+b') as stream:
                     progress('downloading', 0)
                     await self.download(http, item, stream, progress)
-                progress('verifying', item.size)
-                if not await local_io(matches_file, 'payload.partial', scratch_fd, item):
-                    raise BridgeError('download size or checksum does not match the catalog')
-                if item.kind == 'node':
-                    await local_io(unpack, scratch_fd)
-                self.require_current(root, item, parent_fd)
-                file = 'staged' if item.kind == 'node' else 'payload.partial'
-                verified = existing(file, scratch_fd)
-                if verified is None:
-                    raise BridgeError('verified staging entry disappeared')
-                try:
-                    if item.kind == 'node':
-                        exclusive_rename(scratch_fd, file, parent_fd, item.name)
-                    else:
-                        os.link(file, item.name, src_dir_fd=scratch_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
-                except FileExistsError:
-                    raise BridgeError('existing destination will not be overwritten') from None
-                if not same_at(item.name, parent_fd, verified):
-                    raise BridgeError('published package readback did not match')
-                if item.kind == 'node':
-                    with directory_fd((item.name,), start=parent_fd) as node_fd:
-                        if not stat.S_ISREG(os.stat('__init__.py', dir_fd=node_fd, follow_symlinks=False).st_mode):
-                            raise BridgeError('published node pack has no Python entrypoint')
-                    return 'restart_required'
-                return 'installed'
+                    stream.flush()
+                    progress('verifying', item.size)
+                    verified = await local_io(verified_payload, stream, item, runtime_model)
+                    if verified is None:
+                        raise BridgeError('download size or checksum does not match the catalog')
+                    return await self._publish(item, root, parent_fd, scratch_fd, verified)
             finally:
                 if same_at(temp, parent_fd, scratch):
                     shutil.rmtree(temp, dir_fd=parent_fd)
+
+    async def _publish(self, item, root, parent_fd, scratch_fd, verified):
+        file = 'payload.partial'
+        if item.kind == 'node':
+            if not same_file_version(existing(file, scratch_fd), verified):
+                raise BridgeError('verified staging entry changed')
+            await local_io(unpack, scratch_fd)
+            file = 'staged'
+            verified = existing(file, scratch_fd)
+        self.require_current(root, item, parent_fd)
+        if verified is None or not same_file_version(existing(file, scratch_fd), verified):
+            raise BridgeError('verified staging entry changed')
+        try:
+            if item.kind == 'node':
+                exclusive_rename(scratch_fd, file, parent_fd, item.name)
+            else:
+                os.link(file, item.name, src_dir_fd=scratch_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+        except FileExistsError:
+            raise BridgeError('existing destination will not be overwritten') from None
+        if not same_at(item.name, parent_fd, verified):
+            raise BridgeError('published package readback did not match')
+        if item.kind == 'node':
+            with directory_fd((item.name,), start=parent_fd) as node_fd:
+                if not stat.S_ISREG(os.stat('__init__.py', dir_fd=node_fd, follow_symlinks=False).st_mode):
+                    raise BridgeError('published node pack has no Python entrypoint')
+            return 'restart_required'
+        return 'installed'
