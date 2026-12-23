@@ -1,0 +1,117 @@
+import asyncio
+import hmac
+from dataclasses import dataclass
+
+from aiohttp import WSMsgType, web
+
+from .common import MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded, command_json, object_json, wire
+
+
+@dataclass
+class Peer:
+    ws: web.WebSocketResponse
+    ready: bool = False
+    pending: asyncio.Future | None = None
+
+
+class Relay:
+    def __init__(self, operator_token, worker_token, *, timeout=29):
+        if not (TOKEN.fullmatch(operator_token) and TOKEN.fullmatch(worker_token)
+                and not hmac.compare_digest(operator_token, worker_token)):
+            raise BridgeError("relay requires distinct worker and operator tokens")
+        self.operator = "Bearer " + operator_token
+        self.worker = "Bearer " + worker_token
+        self.peer = None
+        self.timeout = timeout
+        self.app = web.Application(client_max_size=MAX_COMMAND)
+        self.app.router.add_post("/v1/commands", self.commands)
+        self.app.router.add_get("/v1/worker", self.connect, allow_head=False)
+        self.app.on_shutdown.append(self.shutdown)
+
+    @staticmethod
+    def authorize(request, expected):
+        if "Origin" in request.headers or "Sec-Fetch-Site" in request.headers:
+            raise web.HTTPForbidden()
+        values = request.headers.getall("Authorization", [])
+        if len(values) != 1 or not hmac.compare_digest(values[0].encode(), expected.encode()):
+            raise web.HTTPUnauthorized()
+
+    async def retire(self, peer):
+        if self.peer is peer:
+            self.peer = None  # Fence the exact peer before any further await.
+        if peer.pending is not None and not peer.pending.done():
+            peer.pending.set_result(None)
+        await peer.ws.close()
+
+    async def shutdown(self, _app):
+        if self.peer is not None:
+            await self.retire(self.peer)
+
+    async def connect(self, request):
+        self.authorize(request, self.worker)
+        if self.peer is not None:
+            raise web.HTTPConflict(text="a worker is already connected")
+        ws = web.WebSocketResponse(max_msg_size=MAX_REPLY, heartbeat=10, timeout=1, compress=False)
+        peer = Peer(ws)
+        self.peer = peer
+        try:
+            await ws.prepare(request)
+            peer.ready = True
+            async for message in ws:
+                pending = peer.pending
+                if message.type != WSMsgType.TEXT or pending is None or pending.done():
+                    break
+                try:
+                    response = object_json(message.data)
+                    if response.keys() - {"id", "state", "workflow", "progress", "assets", "cancel_requested", "error", "data"}:
+                        break
+                except BridgeError:
+                    break
+                pending.set_result(response)
+        finally:
+            await self.retire(peer)
+        return ws
+
+    async def commands(self, request):
+        self.authorize(request, self.operator)
+        if request.content_type != "application/json" or request.headers.get("Content-Encoding", "identity") != "identity":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            async with asyncio.timeout(10):
+                cmd = command_json(await bounded(request.content, MAX_COMMAND))
+                raw_command = wire(cmd)
+                if len(raw_command) > MAX_COMMAND:
+                    raise BridgeError("command exceeds relay limit")
+        except BridgeError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from None
+        except TimeoutError:
+            raise web.HTTPRequestTimeout() from None
+        peer = self.peer
+        if peer is None or not peer.ready or peer.ws.closed:
+            raise web.HTTPServiceUnavailable(text="no worker connected")
+        if peer.pending is not None:
+            raise web.HTTPConflict(text="worker is busy")
+        pending = peer.pending = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(self.timeout):
+                await peer.ws.send_str(raw_command.decode())
+                response = await pending
+                if response is None or response.get("id", "") != cmd.get("id", ""):
+                    raise BridgeError("worker connection closed or invalid job receipt")
+                if "data" in response and cmd["op"] != "asset":
+                    raise BridgeError("unexpected asset response")
+                raw = wire(response)
+                if len(raw) > MAX_REPLY:
+                    raise BridgeError("response exceeds limit")
+                return web.Response(body=raw, content_type="application/json")
+        except TimeoutError:
+            await self.retire(peer)
+            raise web.HTTPGatewayTimeout(text="worker outcome unconfirmed; query job ID, do not replay") from None
+        except (BridgeError, ConnectionError, RuntimeError, ValueError):
+            await self.retire(peer)
+            raise web.HTTPBadGateway(text="worker outcome unconfirmed; query job ID, do not replay") from None
+        except asyncio.CancelledError:
+            await self.retire(peer)
+            raise
+        finally:
+            peer.pending = None

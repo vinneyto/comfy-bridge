@@ -1,53 +1,62 @@
-# Comfy Bridge
+# Comfy Bridge — Python + uv
 
-Local prototype: a Go relay, an outbound Mac worker, and an operator CLI in one binary. The worker uses ComfyUI's loopback API; it does not forward the editor or execute shell commands. This stage does not publish `comfy.camerapath.dev` or install a background service.
+## Быстрая проверка на Mac без VPS
 
-## Run the private smoke test
-
-Requires Go for building on the relay host and ComfyUI with the v0.48.0 job API on the Mac. The Apple Silicon release binary needs no Go installation.
-
-On the relay host, from this repo:
+Распакуй архив и открой терминал в распакованной папке. Нужны `uv` и запущенный ComfyUI с API заданий (целевой интерфейс — ComfyUI v0.48.0). Go не нужен. При первом запуске `uv` может скачать Python 3.13 и зависимости; дальше на том же Mac можно добавить `--offline` перед `--locked`.
 
 ```sh
-go build -o ./comfy-bridge .
-./comfy-bridge init -dir "$HOME/.comfy-bridge-test"
-./comfy-bridge relay \
-  -operator-token-file "$HOME/.comfy-bridge-test/operator.token" \
-  -worker-token-file "$HOME/.comfy-bridge-test/worker.token"
+uv sync --locked
+uv run --locked python -m comfy_bridge smoke
 ```
 
-Leave the operator token on the server. Transfer the worker token securely out of band (or fetch just that token file over your existing private SSH access; keep mode `0600`). Do not paste it into a chat. For the private test, forward the loopback relay port over SSH from the Mac:
+`smoke` временно запускает relay на случайном порту `127.0.0.1`, выдаёт случайные токены в памяти, подключает worker, сохраняет редакторский граф, запускает `EmptyImage → SaveImage`, ждёт завершения и скачивает `comfy-bridge-smoke.png` (64×64). Граф останется в **Workflows → Remote → JOB_ID.json**, а relay выключится при выходе. Не нужны веса, SSH, домен или подключение к нашему VPS. Если ComfyUI слушает другой порт, передай `--comfy http://127.0.0.1:PORT`. Для повторного запуска укажи новый `--out another.png`: существующие файлы не перезаписываются. Проверка не останавливает другие задания, а новый граф может ожидать своей очереди.
+
+## Relay, worker и ctl по отдельности
+
+Терминал сервера, либо первый терминал на Mac для полностью локальной проверки:
 
 ```sh
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 deploy@YOUR_EXISTING_SSH_HOST
+uv run --locked python -m comfy_bridge init --dir .bridge-test
+uv run --locked python -m comfy_bridge relay \
+  --operator-token-file .bridge-test/operator.token \
+  --worker-token-file .bridge-test/worker.token
 ```
 
-With the SSH session and your local ComfyUI already running, in another Mac terminal:
+Для приватной проверки с VPS оставь relay на `127.0.0.1:8765` и открой с Mac существующий SSH-доступ (замени `SSH_HOST` на свой настроенный сервер):
 
 ```sh
-chmod +x ./comfy-bridge-darwin-arm64
-./comfy-bridge-darwin-arm64 worker -relay http://127.0.0.1:8765
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 deploy@SSH_HOST
 ```
 
-Enter the worker token at the hidden prompt (or pass `-token-file PATH`). Use `-comfy http://127.0.0.1:PORT` if needed. Stop the worker with Ctrl-C; that disconnects remote control but does not stop an already submitted ComfyUI job.
-
-Operator commands on the relay host:
+На Mac во втором терминале (передай *только* файл worker-токена через доверенный приватный канал, например SSH; не отправляй токены в чат):
 
 ```sh
-OP="$HOME/.comfy-bridge-test/operator.token"
-./comfy-bridge ctl -token-file "$OP" -op ping
-./comfy-bridge ctl -token-file "$OP" -op submit -graph examples/smoke-api.json -editor examples/smoke-editor.json
-# Use the exact UUID printed by submit for the next commands:
-./comfy-bridge ctl -token-file "$OP" -op watch -id JOB_UUID
-./comfy-bridge ctl -token-file "$OP" -op asset -id JOB_UUID -out ./result.png
-./comfy-bridge ctl -token-file "$OP" -op cancel -id RUNNING_JOB_UUID
+uv run --locked python -m comfy_bridge worker --token-file .bridge-test/worker.token
 ```
 
-ComfyUI saves the editor JSON under **Workflows → Remote → JOB_UUID.json**. It is the separately supplied editable export; the operator must supply matching API and editor graphs. The worker rewrites only the executable graph's `SaveImage` prefix to `remote/JOB_UUID/image_NODE`. The binary checks the saved editor bytes before submitting. `watch` polls status and reports the last sampling progress received over the local ComfyUI WebSocket. A successful download is restricted to that job's output and is re-encoded as PNG without prompt or workflow metadata. For a useful active-cancellation test, run a permitted graph that lasts long enough to cancel.
+Без `--token-file` worker запросит токен в терминале без отображения. Аргументы по умолчанию: relay на `http://127.0.0.1:8765`, ComfyUI на `http://127.0.0.1:8188`. `Ctrl-C` отключает worker, но не отменяет отправленное задание.
 
-## Prototype limits
+Оператор на машине relay, в третьем терминале:
 
-- One connected, trusted Mac and a single operator; separate independently generated tokens. No browser enrollment, keychain retention, launch daemon, or public reverse proxy in this version. Do not expose the loopback test port to the Internet. Future proxying should expose only `/v1/worker` to the Mac over WSS, with `/v1/commands` private to the relay host.
-- At most one `SaveImage` node per submission. Supported nodes are a fixed local allowlist for the existing FLUX 3 samples and a cheap `EmptyImage` smoke test. Inputs must be embedded JPEG/PNG; no URL loaders, arbitrary file reads, model install, video, shell, or blanket queue interruption. Submit a single output branch when adapting a full studio graph.
-- In-memory worker tracking survives a network reconnect, not a worker process restart. A lost submit acknowledgement does **not** justify resubmission; query the printed UUID. Only the exact job-specific cancel endpoint is used; there is no fallback to global `/interrupt`.
-- Tests use Go HTTP/WebSocket fixtures, not a Mac GPU. The tiny smoke workflow is for the first real Mac check.
+```sh
+op=.bridge-test/operator.token
+uv run --locked python -m comfy_bridge ctl --token-file "$op" --op ping
+uv run --locked python -m comfy_bridge ctl --token-file "$op" --op submit \
+  --graph examples/smoke-api.json --editor examples/smoke-editor.json
+# Подставь UUID из строки Job ID:
+uv run --locked python -m comfy_bridge ctl --token-file "$op" --op watch --id JOB_ID
+uv run --locked python -m comfy_bridge ctl --token-file "$op" --op asset --id JOB_ID --out result.png
+uv run --locked python -m comfy_bridge ctl --token-file "$op" --op cancel --id RUNNING_JOB_ID
+```
+
+`watch` показывает последний прогресс сэмплера, если он есть; тест `EmptyImage` слишком прост для наблюдения прогресса и отмены. Отдельно передавай редакторский и API-экспорт одного и того же графа. Worker проверяет запись редакторского файла перед отправкой, а в API-графе заменяет путь `SaveImage` на `remote/JOB_ID/image_NODE`. Принимаются только разрешённые ноды, один выход, локальные имена моделей и встроенные JPEG/PNG. Для теста FLUX используй одну ветку. Выдача ограничена PNG, принадлежащими этому заданию. Отмена адресная, без глобального `/interrupt`.
+
+## Границы прототипа
+
+- Один доверенный Mac и один оператор; разные токены. Нет удалённого шелла, установки нод, произвольных файлов и публичного сервиса. Не выставляй relay/ComfyUI напрямую наружу. При отдельном согласованном размещении — только `/v1/worker` за WSS, операторский API остаётся приватным.
+- Учёт заданий держится в памяти worker и переживает обрыв соединения, но не остановку процесса. Если submit завершился без подтверждения, проверяй тот же UUID, не повторяй отправку вслепую. Ошибка HTTP 409 может означать занятый worker.
+- Версию для Python проверяли на Linux по HTTP/WebSocket с тестовым ComfyUI API; точная совместимость с установленным ComfyUI на твоём Mac проверяется `smoke`.
+
+```sh
+uv run --locked python -m unittest discover -s tests -v
+```

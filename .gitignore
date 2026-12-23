@@ -2,3 +2,7 @@
 /comfy-bridge
 /*.png
 *.token
+/.venv/
+/.bridge-test/
+/.ruff_cache/
+__pycache__/

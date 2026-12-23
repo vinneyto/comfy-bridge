@@ -1,0 +1,244 @@
+import argparse
+import asyncio
+import base64
+import getpass
+import logging
+import secrets
+import sys
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from uuid import uuid4
+
+import aiohttp
+from aiohttp import web
+
+from . import __version__
+from .common import (
+    MAX_ASSET, MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded, clean_png,
+    command_json, loopback, object_json, origin, read_file, session, wire, write_new,
+)
+from .relay import Relay
+from .worker import Worker
+
+LOCAL_RELAY = "http://127.0.0.1:8765"
+LOCAL_COMFY = "http://127.0.0.1:8188"
+
+
+@asynccontextmanager
+async def serve_app(app, host="127.0.0.1", port=0):
+    if not loopback(host):
+        raise BridgeError("relay listener must be on loopback")
+    runner = web.AppRunner(app, access_log=None, handler_cancellation=True,
+                           auto_decompress=False, shutdown_timeout=2)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, host, port).start()
+        _, actual_port, *_ = runner.addresses[0]
+        label = f"[{host}]" if ":" in host else host
+        yield f"http://{label}:{actual_port}"
+    finally:
+        await runner.cleanup()
+
+
+def access_token(path):
+    if path:
+        try:
+            value = read_file(path, 256).decode("ascii").strip()
+        except UnicodeError:
+            raise BridgeError("invalid access token") from None
+    elif sys.stdin.isatty():
+        value = getpass.getpass("Access token: ").strip()
+    else:
+        raise BridgeError("provide --token-file or use an interactive terminal")
+    if not TOKEN.fullmatch(value):
+        raise BridgeError("expected a 64-character access token")
+    return value
+
+
+async def invoke(http, base, token, command):
+    raw = wire(command)
+    if len(raw) > MAX_COMMAND:
+        raise BridgeError("command exceeds limit")
+    command_json(raw)
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    try:
+        async with http.post(
+            base + "/v1/commands", headers=headers, data=raw,
+            allow_redirects=False, timeout=aiohttp.ClientTimeout(total=35, connect=5),
+        ) as response:
+            if response.status != 200:
+                raise BridgeError(f"relay HTTP {response.status}; check job status before retrying submit")
+            value = object_json(await bounded(response.content, MAX_REPLY))
+    except (aiohttp.ClientError, TimeoutError):
+        raise BridgeError("relay request failed; check job status before retrying submit") from None
+    if value.get("id", "") != command.get("id", ""):
+        raise BridgeError("unexpected relay job ID")
+    if value.get("error") is not None and not isinstance(value["error"], str):
+        raise BridgeError("invalid relay error response")
+    return value
+
+
+def checked(result):
+    if result.get("error"):
+        raise BridgeError(result["error"])
+    return result
+
+
+def show(result):
+    print(wire({k: v for k, v in result.items() if k != "data"}).decode(), flush=True)
+
+
+def build_submit(ident, graph, editor):
+    return {"op": "submit", "id": ident, "graph": object_json(read_file(graph, MAX_COMMAND)),
+            "editor": object_json(read_file(editor, MAX_COMMAND))}
+
+
+def save_asset(result, path):
+    data = result.get("data")
+    if not isinstance(data, str):
+        raise BridgeError("relay did not return a PNG")
+    try:
+        image = base64.b64decode(data, validate=True)
+    except ValueError:
+        raise BridgeError("relay returned invalid base64") from None
+    if not image or len(image) > MAX_ASSET:
+        raise BridgeError("asset size is invalid")
+    write_new(path, clean_png(image))
+
+
+async def smoke(http, args):
+    # Starts the real bridge on an ephemeral loopback port and uses your running ComfyUI.
+    worker = Worker(args.comfy, http)
+    await worker.probe()
+    op_token, worker_token = secrets.token_hex(32), secrets.token_hex(32)
+    relay = Relay(op_token, worker_token)
+    examples = Path(__file__).resolve().parent.parent / "examples"
+    async with serve_app(relay.app) as base:
+        task = asyncio.create_task(worker.serve(base, worker_token))
+        try:
+            async with asyncio.timeout(10):
+                while relay.peer is None or not relay.peer.ready:
+                    if task.done():
+                        task.result()
+                        raise BridgeError("worker stopped before connecting")
+                    await asyncio.sleep(.05)
+            ping = checked(await invoke(http, base, op_token, {"op": "ping"}))
+            if ping.get("state") != "online":
+                raise BridgeError("worker did not report online")
+            ident = str(uuid4())
+            print(f"Job ID: {ident}", file=sys.stderr)
+            cmd = build_submit(ident, examples / "smoke-api.json", examples / "smoke-editor.json")
+            show(checked(await invoke(http, base, op_token, cmd)))
+            async with asyncio.timeout(args.wait):
+                while True:
+                    job = checked(await invoke(http, base, op_token, {"op": "status", "id": ident}))
+                    if job.get("state") == "completed":
+                        break
+                    if job.get("state") not in {"pending", "in_progress"}:
+                        raise BridgeError(f"smoke job ended with state {job.get('state')}")
+                    await asyncio.sleep(.5)
+            image = checked(await invoke(http, base, op_token, {"op": "asset", "id": ident}))
+            save_asset(image, args.out)
+            show({**job, "saved_to": str(args.out)})
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+async def run(args):
+    if args.command == "init":
+        args.dir.mkdir(mode=0o700)
+        for role in ("operator", "worker"):
+            write_new(args.dir / f"{role}.token", (secrets.token_hex(32) + "\n").encode())
+        print("Created operator.token and worker.token; keep the operator token on the relay host.")
+        return
+    if args.command == "relay":
+        app = Relay(access_token(args.operator_token_file), access_token(args.worker_token_file)).app
+        async with serve_app(app, args.host, args.port) as base:
+            print(f"Relay listening at {base}", flush=True)
+            await asyncio.Event().wait()
+        return
+    async with session() as http:
+        if args.command == "worker":
+            worker = Worker(args.comfy, http)
+            await worker.probe()
+            await worker.serve(args.relay, access_token(args.token_file))
+        elif args.command == "smoke":
+            if args.out.exists() or args.out.is_symlink():
+                raise BridgeError("choose a new output file; existing files are not overwritten")
+            await smoke(http, args)
+        elif args.command == "ctl":
+            base = origin(args.relay)
+            op, ident = args.op, args.id
+            if op == "submit":
+                if not args.graph or not args.editor:
+                    raise BridgeError("submit requires --graph and --editor")
+                ident = ident or str(uuid4())
+                cmd = build_submit(ident, args.graph, args.editor)
+            else:
+                cmd = {"op": "status" if op == "watch" else op}
+                if op != "ping":
+                    cmd["id"] = ident
+                if op == "asset":
+                    if not args.out:
+                        raise BridgeError("asset requires --out")
+                    cmd["asset"] = args.index
+            command_json(wire(cmd))
+            if op == "submit":
+                print(f"Job ID: {ident}", file=sys.stderr)
+            token = access_token(args.token_file)
+            while True:
+                result = await invoke(http, base, token, cmd)
+                if op == "asset" and not result.get("error"):
+                    save_asset(result, args.out)
+                show(result)
+                checked(result)
+                if op != "watch" or result.get("state") not in {"pending", "in_progress"}:
+                    return
+                await asyncio.sleep(1)
+
+
+def parser():
+    root = argparse.ArgumentParser(description="Private ComfyUI relay and worker")
+    root.add_argument("--version", action="version", version=__version__)
+    sub = root.add_subparsers(dest="command", required=True)
+    init = sub.add_parser("init", help="create two private role tokens")
+    init.add_argument("-dir", "--dir", type=Path, required=True)
+    relay = sub.add_parser("relay", help="run the relay on loopback")
+    relay.add_argument("--host", default="127.0.0.1")
+    relay.add_argument("--port", type=int, default=8765)
+    relay.add_argument("-operator-token-file", "--operator-token-file", required=True)
+    relay.add_argument("-worker-token-file", "--worker-token-file", required=True)
+    worker = sub.add_parser("worker", help="connect the running local ComfyUI to the relay")
+    worker.add_argument("-relay", "--relay", default=LOCAL_RELAY)
+    worker.add_argument("-comfy", "--comfy", default=LOCAL_COMFY)
+    worker.add_argument("-token-file", "--token-file")
+    ctl = sub.add_parser("ctl", help="send an operator command")
+    ctl.add_argument("-relay", "--relay", default=LOCAL_RELAY)
+    ctl.add_argument("-token-file", "--token-file")
+    ctl.add_argument("-op", "--op", default="ping", choices=["ping", "submit", "status", "watch", "cancel", "asset"])
+    for flag in ("id", "graph", "editor", "out"):
+        ctl.add_argument("-" + flag, "--" + flag)
+    ctl.add_argument("-index", "--index", type=int, default=0)
+    local = sub.add_parser("smoke", help="test the whole bridge against your running ComfyUI")
+    local.add_argument("--comfy", default=LOCAL_COMFY)
+    local.add_argument("--out", type=Path, default=Path("comfy-bridge-smoke.png"))
+    local.add_argument("--wait", type=int, default=60)
+    return root
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    try:
+        asyncio.run(run(parser().parse_args()))
+    except KeyboardInterrupt:
+        return 130
+    except (BridgeError, OSError, ValueError, TimeoutError) as exc:
+        print(f"comfy-bridge: {str(exc) or 'operation timed out'}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
