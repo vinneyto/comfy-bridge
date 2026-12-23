@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from aiohttp import WSMsgType, web
 
 from .capabilities import HEADER, SCHEMA
-from .common import DEPS_HEADER, DEPS_OPS, VIDEO_HEADER, MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded, command_json, object_json, wire
+from .common import DEPS_HEADER, DEPS_OPS, RUNTIME_MODEL_HEADER, VIDEO_HEADER, MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded, command_json, object_json, wire
 
 
 @dataclass
@@ -17,6 +17,7 @@ class Peer:
     supports_capabilities: bool = False
     supports_dependencies: bool = False
     supports_video: bool = False
+    supports_runtime_models: bool = False
     pending: asyncio.Future | None = None
 
 
@@ -75,7 +76,8 @@ class Relay:
         ws = web.WebSocketResponse(max_msg_size=MAX_REPLY, heartbeat=10, timeout=1, compress=False)
         peer = Peer(ws, expires, supports_capabilities=request.headers.get(HEADER) == SCHEMA,
                     supports_dependencies=request.headers.get(DEPS_HEADER) == "1",
-                    supports_video=request.headers.get(VIDEO_HEADER) == "1")
+                    supports_video=request.headers.get(VIDEO_HEADER) == "1",
+                    supports_runtime_models=request.headers.get(RUNTIME_MODEL_HEADER) == "1")
         self.peer = peer
         try:
             remaining = None if expires is None else max(0, expires - time.time())
@@ -131,6 +133,8 @@ class Relay:
             return web.json_response(receipt)
         if cmd["op"] == "vace-submit" and not peer.supports_video:
             return web.json_response({"id": cmd["id"], "error": "connect a worker with the Wan VACE profile enabled"})
+        if cmd["op"] == "deps-install-model" and not peer.supports_runtime_models:
+            return web.json_response({"id": cmd["id"], "error": "connect a worker with runtime model admission enabled"})
         pending = peer.pending = asyncio.get_running_loop().create_future()
         try:
             async with asyncio.timeout(self.timeout):

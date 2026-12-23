@@ -15,7 +15,7 @@ from yarl import URL
 from .capabilities import HEADER, SCHEMA, inventory
 from .common import (
     ASSET, DEPS_HEADER, DEPS_OPS, MAX_ASSET, MAX_COMMAND, MAX_REPLY, MAX_VIDEO_INPUT, MAX_VIDEO_REFERENCE,
-    TOKEN, VIDEO_HEADER, BridgeError, bounded,
+    RUNTIME_MODEL_HEADER, TOKEN, VIDEO_HEADER, BridgeError, bounded,
     clean_png, command_json, graph_for_job, object_json, origin, validate_editor, wire, workflow_path,
 )
 from .oidc import RELAY, TOKEN_SHAPE
@@ -46,6 +46,7 @@ class Worker:
         self.jobs = {}
         self.installer = installer
         self.dependency_jobs = {}
+        self.dependency_requests = {}
         self.dependency_task = None
         self.video_enabled = video_enabled
 
@@ -53,14 +54,18 @@ class Worker:
         if self.dependency_task is not None:
             await self.dependency_task
 
-    async def install_dependency(self, receipt):
-        total = self.installer.packages[receipt['package']].size
+    @property
+    def runtime_models(self):
+        return self.installer is not None and self.installer.allow_runtime_models
+
+    async def install_dependency(self, receipt, item):
+        total = item.size
 
         def progress(phase, value):
             receipt['progress'] = {'phase': phase, 'value': value, 'max': total}
 
         try:
-            outcome = await self.installer.install(self.http, receipt["package"], progress=progress)
+            outcome = await self.installer.install_admitted(self.http, item, progress=progress)
         except BridgeError as exc:
             receipt.update(state="failed", error=str(exc))
         except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
@@ -78,31 +83,40 @@ class Worker:
     def dependency_command(self, cmd):
         op = cmd["op"]
         if op == "deps-list":
-            return {"install_enabled": self.installer is not None,
-                    "packages": self.installer.list() if self.installer else []}
+            try:
+                return {"install_enabled": self.installer is not None,
+                        "packages": self.installer.list() if self.installer else []}
+            except BridgeError as exc:
+                return {"error": str(exc)}
         ident = cmd["id"]
         receipt = {"id": ident}
         try:
             if self.installer is None:
                 raise BridgeError("dependency install is disabled on this worker")
             previous = self.dependency_jobs.get(ident)
+            request = (op, cmd.get("package") if op == "deps-install" else
+                       wire(cmd["model"]) if op == "deps-install-model" else None)
             if previous is not None:
-                if op == "deps-install" and cmd["package"] != previous["package"]:
+                if op != "deps-status" and request != self.dependency_requests[ident]:
                     raise BridgeError("install ID already belongs to a different package")
                 return previous.copy()
             if op == "deps-status":
                 raise BridgeError("unknown install ID on this worker")
-            key = cmd["package"]
-            if key not in self.installer.packages:
-                raise BridgeError("package is not in the local catalog")
             if self.dependency_task is not None and not self.dependency_task.done():
                 raise BridgeError("a package install is already running")
             if len(self.dependency_jobs) >= 256:
                 raise BridgeError("dependency job limit reached; restart worker after transfers finish")
+            if op == "deps-install-model":
+                item = self.installer.admit_model(cmd["model"])
+                key = item.name
+            else:
+                key = cmd["package"]
+                item = self.installer.admit(key)
             receipt.update(package=key, state="in_progress", progress={
-                'phase': 'preparing', 'value': 0, 'max': self.installer.packages[key].size})
+                'phase': 'preparing', 'value': 0, 'max': item.size})
             self.dependency_jobs[ident] = receipt
-            self.dependency_task = asyncio.create_task(self.install_dependency(receipt))
+            self.dependency_requests[ident] = request
+            self.dependency_task = asyncio.create_task(self.install_dependency(receipt, item))
         except BridgeError as exc:
             receipt["error"] = str(exc)
         return receipt.copy()
@@ -229,6 +243,10 @@ class Worker:
             return {"state": "online"}
         if op == "capabilities":
             snap = await inventory(self.request)
+            if self.installer and self.installer.reload_catalog:
+                snap["bridge"]["dependency_catalog_reload"] = True
+            if self.runtime_models:
+                snap["bridge"]["runtime_model_install"] = True
             if self.video_enabled:
                 snap["bridge"]["output_formats"].append("mp4")
                 snap["bridge"]["video_profiles"] = ["wan-vace-1.3b-short"]
@@ -353,7 +371,8 @@ class Worker:
                 try:
                     async with self.http.ws_connect(
                         base + "/v1/worker", headers={"Authorization": "Bearer " + token, HEADER: SCHEMA, DEPS_HEADER: "1",
-                                                       VIDEO_HEADER: "1" if self.video_enabled else "0"},
+                                                       VIDEO_HEADER: "1" if self.video_enabled else "0",
+                                                       RUNTIME_MODEL_HEADER: "1" if self.runtime_models else "0"},
                         max_msg_size=MAX_COMMAND, heartbeat=10, compress=0,
                         timeout=aiohttp.ClientWSTimeout(ws_close=1),
                     ) as ws:

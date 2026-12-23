@@ -211,10 +211,14 @@ async def run(args):
             worker = Worker(args.comfy, http)
             show(await worker.handle({"op": "capabilities"}))
         elif args.command == "worker":
-            enabled = args.dependency_catalog is not None
+            enabled = args.dependency_catalog is not None or args.allow_runtime_models
             if enabled != bool(args.models_dir or args.custom_nodes_dir):
-                raise BridgeError("enable dependency install with a catalog and explicit local install directory")
-            installer = Installer(args.dependency_catalog, args.models_dir, args.custom_nodes_dir) if enabled else None
+                raise BridgeError("enable dependency install with a catalog or runtime model opt-in and explicit local install directory")
+            if args.reload_dependency_catalog and args.dependency_catalog is None:
+                raise BridgeError("catalog reload requires --dependency-catalog")
+            installer = Installer(args.dependency_catalog, args.models_dir, args.custom_nodes_dir,
+                                  reload_catalog=args.reload_dependency_catalog,
+                                  allow_runtime_models=args.allow_runtime_models) if enabled else None
             worker = Worker(args.comfy, http, installer=installer, video_enabled=args.enable_vace)
             base = origin(args.relay or (LOCAL_RELAY if args.token_file else RELAY))
             await worker.probe()
@@ -258,12 +262,17 @@ async def run(args):
                 if op == "deps-install":
                     ident = cmd["id"] = ident or str(uuid4())
                     cmd["package"] = args.package
+                if op == "deps-install-model":
+                    if not args.model_descriptor or args.package:
+                        raise BridgeError("deps-install-model requires --model-descriptor (not --package)")
+                    ident = cmd["id"] = ident or str(uuid4())
+                    cmd["model"] = object_json(read_file(args.model_descriptor, 4096))
                 if op == "asset":
                     if not args.out:
                         raise BridgeError("asset requires --out")
                     cmd["asset"] = args.index
             command_json(wire(cmd))
-            if op in ("submit", "deps-install", "vace-submit"):
+            if op in ("submit", "deps-install", "deps-install-model", "vace-submit"):
                 print(f"Job ID: {ident}", file=sys.stderr)
             token = access_token(args.token_file)
             previous = None
@@ -317,6 +326,8 @@ def parser():
     worker.add_argument("-comfy", "--comfy", default=LOCAL_COMFY)
     worker.add_argument("-token-file", "--token-file")
     worker.add_argument("--dependency-catalog", type=Path, help="owner-approved local package catalog (opt-in)")
+    worker.add_argument("--reload-dependency-catalog", action="store_true", help="read the local catalog per list/admission")
+    worker.add_argument("--allow-runtime-models", action="store_true", help="allow pinned safetensors descriptors under the local models root")
     worker.add_argument("--models-dir", type=Path, help="local ComfyUI models root")
     worker.add_argument("--custom-nodes-dir", type=Path, help="local ComfyUI custom_nodes root")
     worker.add_argument("--enable-vace", action="store_true", help="opt in to the fixed short Wan VACE video profile")
@@ -330,6 +341,7 @@ def parser():
         ctl.add_argument("-" + flag, "--" + flag)
     ctl.add_argument("--name", help="display name for a submitted workflow (default: editor filename)")
     ctl.add_argument("--package", help="ID from the worker's local catalog for deps-install")
+    ctl.add_argument("--model-descriptor", type=Path, help="pinned model descriptor JSON for deps-install-model")
     ctl.add_argument("--clip", type=Path, help="normalized silent H.264 MP4 for vace-submit")
     ctl.add_argument("--reference", type=Path, help="768x432 JPEG for vace-submit")
     ctl.add_argument("--prompt", help="wardrobe edit prompt for vace-submit")

@@ -30,10 +30,11 @@ NODES = {
 LIMITS = {"width": 2048, "height": 2048, "batch_size": 1, "steps": 40, "resolution.megapixels": 2}
 PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", re.ASCII)
 DEPS_HEADER = "X-Comfy-Bridge-Dependencies"
+RUNTIME_MODEL_HEADER = "X-Comfy-Bridge-Runtime-Models"
 VIDEO_HEADER = "X-Comfy-Bridge-Vace"
 MAX_VIDEO_INPUT = 4 << 20
 MAX_VIDEO_REFERENCE = 1 << 20
-DEPS_OPS = {"deps-list", "deps-install", "deps-status"}
+DEPS_OPS = {"deps-list", "deps-install", "deps-install-model", "deps-status"}
 NO_JOB_OPS = {"ping", "capabilities", "deps-list"}
 OPS = NO_JOB_OPS | DEPS_OPS | {"submit", "vace-submit", "status", "cancel", "asset"}
 WORKFLOW_TITLE = "comfy_bridge_title"
@@ -126,6 +127,11 @@ def command_json(raw):
         package = data.get("package")
         if not isinstance(package, str) or not PACKAGE.fullmatch(package):
             raise BridgeError("invalid local catalog package ID")
+    if op == "deps-install-model":
+        keys.add("model")
+        model = data.get("model")
+        if type(model) is not dict or len(wire(model)) > 4096:
+            raise BridgeError("expected a bounded model descriptor")
     if op == "asset":
         keys.add("asset")
         idx = data.get("asset", 0)

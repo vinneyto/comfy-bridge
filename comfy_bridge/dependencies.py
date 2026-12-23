@@ -291,6 +291,14 @@ class Installer:
         """Catalog snapshot for inspection; use admit() to retain a package for a job."""
         return self._read_catalog() if self._reload_catalog else self._packages
 
+    @property
+    def reload_catalog(self):
+        return self._reload_catalog
+
+    @property
+    def allow_runtime_models(self):
+        return self._allow_runtime_models
+
     def list(self):
         return [{'id': key, 'kind': v.kind, 'name': v.name, 'size': v.size}
                 for key, v in sorted(self.packages.items())]
