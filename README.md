@@ -122,6 +122,20 @@ uv run --locked python -m comfy_bridge ctl --token-file "$op" --op deps-status -
 
 Скачивание зависимостей не меняет список разрешённых нод для удалённой генерации.
 
+### Установить Wan VACE 14B через мост
+
+Каталог `examples/wan-vace-14b-dependencies.json` разрешает скачать только официальный FP16-файл Comfy-Org (34,68 GB). Проверь, что на диске с папкой моделей есть хотя бы 35 GB свободного места для установки; для рендера оставь дополнительный запас. Уже установленные Wan VAE и UMT5 скачивать повторно не нужно.
+
+На Mac из свежего checkout:
+
+```sh
+caffeinate -i uv run --locked python -m comfy_bridge worker --enable-vace \
+  --dependency-catalog examples/wan-vace-14b-dependencies.json \
+  --models-dir "$HOME/ComfyUI-local/models"
+```
+
+Это только разрешает установку. Когда воркер подключится, оператор запускает `ctl --op deps-install --package wan-vace-14b` с локальным токеном оператора. Каталог не добавляет видеопрофиль 14B: 720p с маской требует отдельного обновления профиля.
+
 ## Короткое видео Wan VACE через мост
 
 В 0.7.0 обновляются relay и воркер. На Mac из папки нового релиза при запущенном ComfyUI:

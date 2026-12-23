@@ -1,0 +1,10 @@
+{
+  "wan-vace-14b": {
+    "kind": "model",
+    "folder": "diffusion_models",
+    "name": "wan2.1_vace_14B_fp16.safetensors",
+    "url": "https://huggingface.co/Comfy-Org/Wan-2.1/resolve/ddc3310a3aea914622253a6ef0f14b114ef62f3d/split_files/diffusion_models/wan2.1_vace_14B_fp16.safetensors",
+    "size": 34675323640,
+    "sha256": "f202a5c59b8a91ada1862c46a038214f1f7f216c61ec8350d25f69b919da4307"
+  }
+}

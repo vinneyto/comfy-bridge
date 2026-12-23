@@ -21,7 +21,7 @@ from yarl import URL
 from .capabilities import MODEL_FOLDERS
 from .common import BridgeError, MODEL, PACKAGE, object_json, read_file
 
-MAX_MODEL = 24 << 30
+MAX_MODEL = 33 << 30
 MAX_ARCHIVE = 64 << 20
 MAX_EXPANDED = 128 << 20
 MODEL_SOURCE = re.compile(r'/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/resolve/[0-9a-f]{40}/[A-Za-z0-9_./-]+\.safetensors', re.ASCII)

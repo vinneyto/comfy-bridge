@@ -56,6 +56,20 @@ class DependencyTests(unittest.IsolatedAsyncioTestCase):
         path.write_text(json.dumps(items))
         return Installer(path, self.models, self.nodes)
 
+    def test_pinned_vace_14b_catalog_fits_model_limit(self):
+        from comfy_bridge.dependencies import MAX_MODEL, entry
+
+        catalog = Path(__file__).resolve().parents[1] / 'examples/wan-vace-14b-dependencies.json'
+        items = json.loads(catalog.read_text())
+        self.assertEqual(list(items), ['wan-vace-14b'])
+        spec = items['wan-vace-14b']
+        self.assertEqual(entry(spec).size, 34_675_323_640)
+        self.assertEqual(entry(spec).folder, 'diffusion_models')
+        with self.assertRaisesRegex(BridgeError, 'size'):
+            entry(spec | {'size': MAX_MODEL + 1})
+        with self.assertRaisesRegex(BridgeError, 'size'):
+            entry(catalog_entry('node', b'', size=spec['size']))
+
     async def perform(self, installer, package, data):
         # Exercise the real staging/validation/publish code, substituting only the source
         # transport. Production URL/redirect policy has separate tests.
