@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 import webbrowser
+from dataclasses import dataclass, field
 from urllib.parse import urlencode
 
 import aiohttp
@@ -23,12 +24,44 @@ CLIENT_ID = "comfy-bridge-native"
 CALLBACK_PORT = 8766
 CALLBACK = f"http://127.0.0.1:{CALLBACK_PORT}/callback"
 SCOPES = frozenset({"openid", "comfy_bridge_worker"})
+SESSION_SCOPES = SCOPES | {"offline_access"}
 LOGIN_MAX_AGE = 60
 MAX_TTL = 1800
+SESSION_MAX_AGE = 12 * 60 * 60
+RENEW_EARLY = 60
 ENDPOINTS = {"authorization_endpoint": IDP + "authorize/", "token_endpoint": IDP + "token/",
              "userinfo_endpoint": IDP + "userinfo/", "jwks_uri": ISSUER + "jwks/"}
 TOKEN_SHAPE = re.compile(r"[A-Za-z0-9._~-]{1,4096}")
 KEY_ID = re.compile(r"[A-Za-z0-9._~-]{1,128}")
+
+
+@dataclass(frozen=True)
+class WorkerGrant:
+    access: str = field(repr=False)
+    refresh: str = field(repr=False)
+    subject: str = field(repr=False)
+    session_id: str = field(repr=False)
+    expires: int
+    deadline: int
+
+    @property
+    def renew_at(self):
+        return min(self.expires - RENEW_EARLY, self.deadline)
+
+
+def session_deadline(claims):
+    started = claims.get("auth_time")
+    sid = claims.get("sid")
+    if (type(started) is not int or not 0 < started <= claims["iat"]
+            or not isinstance(sid, str) or not TOKEN_SHAPE.fullmatch(sid)):
+        raise BridgeError("Authentik did not bind the token to a login session")
+    return started + SESSION_MAX_AGE
+
+
+def worker_expiry(claims):
+    if set(claims["scope"].split()) == SESSION_SCOPES:
+        return min(claims["exp"], session_deadline(claims))
+    return claims["exp"]  # Older CLI: a single access token, no renewal.
 
 
 def same_text(a, b):
@@ -59,7 +92,8 @@ class OIDC:
         if data.get("issuer") != ISSUER or any(data.get(k) != v for k, v in ENDPOINTS.items()):
             raise BridgeError("unexpected Authentik issuer or endpoints")
         checks = (("S256", "code_challenge_methods_supported"), ("RS256", "id_token_signing_alg_values_supported"),
-                  ("code", "response_types_supported"), *((s, "scopes_supported") for s in SCOPES))
+                  ("code", "response_types_supported"), ("refresh_token", "grant_types_supported"),
+                  *((s, "scopes_supported") for s in SESSION_SCOPES))
         if any(not isinstance(data.get(field), list) or value not in data[field] for value, field in checks):
             raise BridgeError("Authentik does not advertise the required native flow")
         return cls(http, ISSUER, CLIENT_ID, ENDPOINTS)
@@ -118,9 +152,11 @@ class OIDC:
         scope = claims.get("scope")
         # Authentik's signed access tokens have azp/uid/scope; its ID tokens do not.
         if (claims.get("azp") != self.client_id or not isinstance(claims.get("uid"), str)
-                or not claims["uid"] or not isinstance(scope, str) or set(scope.split()) != SCOPES
+                or not claims["uid"] or not isinstance(scope, str) or set(scope.split()) not in (SCOPES, SESSION_SCOPES)
                 or "act" in claims or (owner is not None and not same_text(claims["sub"], owner))):
             raise BridgeError("token is not approved for a Comfy Bridge worker")
+        if worker_expiry(claims) <= time.time():
+            raise BridgeError("Comfy Bridge sign-in expired")
         if check_live:
             account = await fetch_json(self.http, "GET", self.endpoints["userinfo_endpoint"],
                                        headers={"Authorization": "Bearer " + token})
@@ -128,16 +164,36 @@ class OIDC:
                 raise BridgeError("Authentik denied this worker identity")
         return claims
 
-    async def redeem(self, code, verifier, nonce, redirect_uri=CALLBACK):
-        fields = {"grant_type": "authorization_code", "client_id": self.client_id, "redirect_uri": redirect_uri,
-                  "code": code, "code_verifier": verifier}
+    async def grant(self, fields, nonce=None, previous=None):
         payload = await fetch_json(self.http, "POST", self.endpoints["token_endpoint"], data=fields)
         if str(payload.get("token_type", "")).lower() != "bearer":
             raise BridgeError("Authentik did not return a bearer token")
         identity = await self.verify(payload.get("id_token"), nonce=nonce)
         access = payload.get("access_token")
         claims = await self.verify_access(access, owner=identity["sub"], nonce=nonce)
-        return access, claims["exp"]
+        refresh = payload.get("refresh_token")
+        if (set(claims["scope"].split()) != SESSION_SCOPES or not isinstance(refresh, str)
+                or not TOKEN_SHAPE.fullmatch(refresh) or same_text(refresh, access)):
+            raise BridgeError("Authentik did not issue a rotating refresh token")
+        deadline = session_deadline(claims)
+        if previous is not None and (
+            not same_text(claims["sub"], previous.subject) or not same_text(claims["sid"], previous.session_id)
+            or deadline != previous.deadline or claims["exp"] <= previous.expires
+            or same_text(refresh, previous.refresh)
+        ):
+            raise BridgeError("Authentik changed the session or did not rotate the token")
+        return WorkerGrant(access, refresh, claims["sub"], claims["sid"], claims["exp"], deadline)
+
+    async def redeem(self, code, verifier, nonce, redirect_uri=CALLBACK):
+        fields = {"grant_type": "authorization_code", "client_id": self.client_id, "redirect_uri": redirect_uri,
+                  "code": code, "code_verifier": verifier}
+        return await self.grant(fields, nonce=nonce)
+
+    async def renew(self, previous):
+        if time.time() >= previous.deadline:
+            raise BridgeError("Comfy Bridge sign-in reached its 12-hour limit")
+        return await self.grant({"grant_type": "refresh_token", "client_id": self.client_id,
+                                 "refresh_token": previous.refresh}, previous=previous)
 
 
 CALLBACK_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
@@ -177,7 +233,7 @@ async def browser_login(oidc, *, opener=None, port=CALLBACK_PORT, timeout=180):
             raise BridgeError(f"cannot open sign-in callback on 127.0.0.1:{port}; close any other worker") from None
         url = oidc.endpoints["authorization_endpoint"] + "?" + urlencode({
             "client_id": oidc.client_id, "redirect_uri": redirect_uri, "response_type": "code",
-            "scope": " ".join(sorted(SCOPES)), "state": state, "nonce": nonce,
+            "scope": " ".join(sorted(SESSION_SCOPES)), "state": state, "nonce": nonce,
             "code_challenge": challenge, "code_challenge_method": "S256", "max_age": str(LOGIN_MAX_AGE),
         })
         print("Opening Authentik sign-in in your browser…", flush=True)

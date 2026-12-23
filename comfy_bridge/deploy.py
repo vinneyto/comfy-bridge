@@ -10,7 +10,7 @@ from aiohttp import web
 
 from .__main__ import access_token, serve_app
 from .common import BridgeError, UUID, read_file, session
-from .oidc import OIDC
+from .oidc import OIDC, worker_expiry
 from .relay import Relay
 
 
@@ -26,7 +26,7 @@ async def deploy(args):
                 claims = await oidc.verify_access(token, owner=owner, check_live=True)
             except BridgeError:
                 raise web.HTTPUnauthorized() from None
-            return claims["exp"]
+            return worker_expiry(claims)
 
         relay = Relay(access_token(args.credentials / "operator.token"), None, worker_auth=authenticate)
         await listen(args, relay)

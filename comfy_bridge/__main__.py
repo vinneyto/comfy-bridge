@@ -156,6 +156,33 @@ async def smoke(http, args):
                 await task
 
 
+async def run_oidc_worker(worker, base, oidc, *, login=browser_login):
+    monitor = asyncio.create_task(worker.monitor())
+    try:
+        while True:
+            grant = await login(oidc)
+            try:
+                while True:
+                    await worker.serve(base, grant.access, oidc=True,
+                                       renew_at=grant.renew_at, monitor_progress=False)
+                    if time.time() >= grant.deadline:
+                        print("12-hour worker sign-in ended; please sign in again.", flush=True)
+                        break
+                    try:
+                        grant = await oidc.renew(grant)
+                    except BridgeError:
+                        # The IdP may already have consumed the old token even if
+                        # the response was lost. Never retry a rotating credential.
+                        print("Worker sign-in could not be renewed; please sign in again.", flush=True)
+                        break
+            finally:
+                del grant
+    finally:
+        monitor.cancel()
+        with suppress(asyncio.CancelledError):
+            await monitor
+
+
 async def run(args):
     if args.command == "init":
         args.dir.mkdir(mode=0o700)
@@ -179,20 +206,7 @@ async def run(args):
             else:
                 if base != RELAY or args.token_file:
                     raise BridgeError("public worker sign-in requires Authentik on the configured Comfy Bridge")
-                oidc = await OIDC.discover(http)
-                while True:
-                    token, expires = await browser_login(oidc)
-                    try:
-                        async with asyncio.timeout(max(0, expires - time.time())):
-                            await worker.serve(base, token, oidc=True)
-                    except TimeoutError:
-                        pass
-                    except BridgeError:
-                        if time.time() < expires:
-                            raise
-                    finally:
-                        del token
-                    print("Worker sign-in expired; opening Authentik again.", flush=True)
+                await run_oidc_worker(worker, base, await OIDC.discover(http))
         elif args.command == "smoke":
             if args.out.exists() or args.out.is_symlink():
                 raise BridgeError("choose a new output file; existing files are not overwritten")

@@ -19,7 +19,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from comfy_bridge.__main__ import serve_app
 from comfy_bridge.common import BridgeError, session
-from comfy_bridge.oidc import OIDC
+from comfy_bridge.oidc import OIDC, SESSION_MAX_AGE, SESSION_SCOPES, worker_expiry
 from comfy_bridge.relay import Relay
 
 
@@ -118,7 +118,7 @@ class OIDCRelayTests(unittest.IsolatedAsyncioTestCase):
             claims = await self.oidc.verify_access(token, owner=OWNER, check_live=True)
         except BridgeError:
             raise web.HTTPUnauthorized() from None
-        return claims["exp"]
+        return worker_expiry(claims)
 
     def claims(self, **overrides):
         now = int(time.time())
@@ -172,6 +172,8 @@ class OIDCRelayTests(unittest.IsolatedAsyncioTestCase):
             "UID": self.signed(self.claims(uid="")),
             "scope": self.signed(self.claims(scope="openid comfy_bridge_worker_other")),
             "expiry": self.signed(self.claims(iat=now - 120, exp=now - 60)),
+            "12h cutoff even with valid access expiry": self.signed(self.claims(
+                auth_time=now - SESSION_MAX_AGE, sid="short-session", scope=" ".join(SESSION_SCOPES))),
             "ID token": self.signed(id_token),
             "former static token": STATIC_WORKER_TOKEN,
             "operator token": OPERATOR_TOKEN,
@@ -213,7 +215,8 @@ class OIDCRelayTests(unittest.IsolatedAsyncioTestCase):
         wall_now = time.time()
         exp = int(wall_now) + 3
         deadline = loop.time() + (exp - wall_now)
-        short_lived = self.signed(self.claims(exp=exp))
+        short_lived = self.signed(self.claims(auth_time=exp - SESSION_MAX_AGE, sid="expiring-session",
+                                             scope=" ".join(SESSION_SCOPES)))
         async with asyncio.timeout_at(deadline + 1.0):
             async with self.connect(short_lived) as worker:
                 self.assertLess(loop.time(), deadline)

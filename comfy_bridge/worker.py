@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hmac
 import logging
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from urllib.parse import quote, urlencode
@@ -197,13 +198,36 @@ class Worker:
                 pass
             await asyncio.sleep(RECONNECT)
 
-    async def serve(self, relay_base, token, *, oidc=False):
+    async def exchange(self, ws, renew_at=None):
+        while renew_at is None or time.time() < renew_at:
+            try:
+                # Only wait for a new command until renewal. Once received, finish
+                # the command and send its receipt before closing this socket.
+                remaining = None if renew_at is None else max(0, renew_at - time.time())
+                async with asyncio.timeout(remaining):
+                    message = await ws.receive()
+            except TimeoutError:
+                return
+            if message.type != aiohttp.WSMsgType.TEXT:
+                return
+            cmd = command_json(message.data)
+            try:
+                async with asyncio.timeout(23):
+                    response = await self.handle(cmd)
+            except TimeoutError:
+                response = {"error": "worker outcome unconfirmed; query job ID, do not replay"}
+                if "id" in cmd:
+                    response["id"] = cmd["id"]
+            async with asyncio.timeout(5):
+                await ws.send_str(wire(response).decode())
+
+    async def serve(self, relay_base, token, *, oidc=False, renew_at=None, monitor_progress=True):
         base = origin(relay_base)
         if not (base == RELAY and TOKEN_SHAPE.fullmatch(token) if oidc else TOKEN.fullmatch(token)):
             raise BridgeError("invalid worker token")
-        monitor = asyncio.create_task(self.monitor())
+        monitor = asyncio.create_task(self.monitor()) if monitor_progress else None
         try:
-            while True:
+            while renew_at is None or time.time() < renew_at:
                 try:
                     async with self.http.ws_connect(
                         base + "/v1/worker", headers={"Authorization": "Bearer " + token},
@@ -211,26 +235,18 @@ class Worker:
                         timeout=aiohttp.ClientWSTimeout(ws_close=1),
                     ) as ws:
                         LOG.info("Connected to relay; Ctrl-C disconnects the worker")
-                        async for message in ws:
-                            if message.type != aiohttp.WSMsgType.TEXT:
-                                break
-                            cmd = command_json(message.data)
-                            try:
-                                async with asyncio.timeout(23):
-                                    response = await self.handle(cmd)
-                            except TimeoutError:
-                                response = {"error": "worker outcome unconfirmed; query job ID, do not replay"}
-                                if "id" in cmd:
-                                    response["id"] = cmd["id"]
-                            await ws.send_str(wire(response).decode())
+                        await self.exchange(ws, renew_at)
                 except aiohttp.WSServerHandshakeError as exc:
                     if exc.status in {401, 403}:
                         raise BridgeError("worker token was rejected") from None
                 except (aiohttp.ClientError, ConnectionError, TimeoutError):
                     pass
+                if renew_at is not None and time.time() >= renew_at:
+                    return
                 LOG.info("Relay unavailable; retry in %d seconds", RECONNECT)
-                await asyncio.sleep(RECONNECT)
+                await asyncio.sleep(RECONNECT if renew_at is None else max(0, min(RECONNECT, renew_at - time.time())))
         finally:
-            monitor.cancel()
-            with suppress(asyncio.CancelledError):
-                await monitor
+            if monitor is not None:
+                monitor.cancel()
+                with suppress(asyncio.CancelledError):
+                    await monitor
