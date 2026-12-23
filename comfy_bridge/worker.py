@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hmac
 import logging
+import re
 import time
 from contextlib import suppress
 from dataclasses import dataclass
@@ -11,11 +12,14 @@ from uuid import uuid4
 import aiohttp
 from yarl import URL
 
+from .capabilities import HEADER, SCHEMA, inventory
 from .common import (
-    ASSET, MAX_ASSET, MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded,
+    ASSET, DEPS_HEADER, DEPS_OPS, MAX_ASSET, MAX_COMMAND, MAX_REPLY, MAX_VIDEO_INPUT, MAX_VIDEO_REFERENCE,
+    TOKEN, VIDEO_HEADER, BridgeError, bounded,
     clean_png, command_json, graph_for_job, object_json, origin, validate_editor, wire, workflow_path,
 )
 from .oidc import RELAY, TOKEN_SHAPE
+from .video import OUTPUT_NODE, checked_decode, graph_and_editor, names, prepare_media
 
 LOG = logging.getLogger(__name__)
 STATES = {"pending", "in_progress", "completed", "failed", "cancelled"}
@@ -30,17 +34,74 @@ class Job:
     submitted: bool = False
     cancelled: bool = False
     progress: dict | None = None
+    video: bool = False
+    terminal_state: str | None = None
 
 
 class Worker:
-    def __init__(self, base, http):
+    def __init__(self, base, http, *, installer=None, video_enabled=False):
         self.base = origin(base, local_only=True)
         self.http = http
         self.client_id = str(uuid4())
         self.jobs = {}
+        self.installer = installer
+        self.dependency_jobs = {}
+        self.dependency_task = None
+        self.video_enabled = video_enabled
+
+    async def finish_dependencies(self):
+        if self.dependency_task is not None:
+            await self.dependency_task
+
+    async def install_dependency(self, receipt):
+        try:
+            outcome = await self.installer.install(self.http, receipt["package"])
+        except BridgeError as exc:
+            receipt.update(state="failed", error=str(exc))
+        except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
+            receipt.update(state="failed", error="package transfer or local file operation failed")
+        except asyncio.CancelledError:
+            receipt.update(state="failed", error="worker stopped during package installation")
+            raise
+        except Exception as exc:
+            LOG.error("Dependency install failed unexpectedly: %s", type(exc).__name__)
+            receipt.update(state="failed", error="package could not be installed")
+        else:
+            receipt.update(state="completed", outcome=outcome)
+
+    def dependency_command(self, cmd):
+        op = cmd["op"]
+        if op == "deps-list":
+            return {"install_enabled": self.installer is not None,
+                    "packages": self.installer.list() if self.installer else []}
+        ident = cmd["id"]
+        receipt = {"id": ident}
+        try:
+            if self.installer is None:
+                raise BridgeError("dependency install is disabled on this worker")
+            previous = self.dependency_jobs.get(ident)
+            if previous is not None:
+                if op == "deps-install" and cmd["package"] != previous["package"]:
+                    raise BridgeError("install ID already belongs to a different package")
+                return previous.copy()
+            if op == "deps-status":
+                raise BridgeError("unknown install ID on this worker")
+            key = cmd["package"]
+            if key not in self.installer.packages:
+                raise BridgeError("package is not in the local catalog")
+            if self.dependency_task is not None and not self.dependency_task.done():
+                raise BridgeError("a package install is already running")
+            if len(self.dependency_jobs) >= 256:
+                raise BridgeError("dependency job limit reached; restart worker after transfers finish")
+            receipt.update(package=key, state="in_progress")
+            self.dependency_jobs[ident] = receipt
+            self.dependency_task = asyncio.create_task(self.install_dependency(receipt))
+        except BridgeError as exc:
+            receipt["error"] = str(exc)
+        return receipt.copy()
 
     async def request(self, method, path, *, data=None, limit=MAX_REPLY):
-        headers = {"Content-Type": "application/json"} if data is not None else None
+        headers = {"Content-Type": "application/json"} if isinstance(data, bytes) else None
         try:
             async with self.http.request(
                 method, URL(self.base + path, encoded=True), data=data,
@@ -62,15 +123,40 @@ class Worker:
             raise BridgeError("job ID already used; check status rather than resubmitting")
         if len(self.jobs) >= 256:
             raise BridgeError("worker job limit reached; restart after active jobs finish")
-        graph, output = await asyncio.to_thread(graph_for_job, cmd["graph"], ident)
-        validate_editor(cmd["editor"])
+        video = cmd["op"] == "vace-submit"
+        if video:
+            if not self.video_enabled:
+                raise BridgeError("Wan VACE profile is disabled on this worker")
+            previous = next(((oid, j) for oid, j in reversed(self.jobs.items()) if j.video and j.submitted), None)
+            if previous is not None and previous[1].terminal_state is None:
+                oid, old = previous
+                code, raw = await self.request("GET", "/api/jobs/" + oid, limit=2 << 20)
+                state = object_json(raw) if code == 200 else {}
+                if state.get("id") == oid and state.get("status") in ("completed", "cancelled", "failed"):
+                    old.terminal_state = state["status"]
+                elif code == 404 and old.cancelled:
+                    old.terminal_state = "cancelled"
+                else:
+                    raise BridgeError("previous video job is still active or its state is unconfirmed")
+            clip, reference = await asyncio.to_thread(prepare_media, cmd, MAX_VIDEO_INPUT, MAX_VIDEO_REFERENCE)
+            graph, document = graph_and_editor(ident, cmd["prompt"])
+            output = OUTPUT_NODE
+        else:
+            graph, output = await asyncio.to_thread(graph_for_job, cmd["graph"], ident)
+            document = cmd["editor"]
+        validate_editor(document)
         payload = wire({"prompt": graph, "client_id": self.client_id, "prompt_id": ident})
-        editor = wire(cmd["editor"])
+        editor = wire(document)
         if len(editor) > MAX_COMMAND or len(payload) > MAX_COMMAND:
             raise BridgeError("graph exceeds worker limit")
-        job = Job(workflow_path(cmd["editor"], ident), output, f"image_{output.replace(':', '0')}_")
+        kind = "video" if video else "image"
+        job = Job(workflow_path(document, ident), output, f"{kind}_{output.replace(':', '0')}_", video=video)
         self.jobs[ident] = job
         result["workflow"] = job.workflow
+        if video:
+            source_name, reference_name = names(ident)
+            await self.upload_input(source_name, clip, "video/mp4")
+            await self.upload_input(reference_name, reference, "image/jpeg")
         path = "/userdata/" + quote(job.workflow, safe="")
         try:
             code, _ = await self.request("POST", path + "?overwrite=false", data=editor, limit=4096)
@@ -95,6 +181,19 @@ class Worker:
             raise BridgeError("submit outcome unconfirmed; query this job ID, do not resubmit") from None
         result["state"] = "pending"
 
+    async def upload_input(self, name, data, mime):
+        form = aiohttp.FormData()
+        form.add_field("type", "input")
+        form.add_field("image", data, filename=name, content_type=mime)
+        code, raw = await self.request("POST", "/upload/image", data=form, limit=32 << 10)
+        response = object_json(raw) if code == 200 else {}
+        if (response.get("name"), response.get("type"), response.get("subfolder")) != (name, "input", ""):
+            raise BridgeError("ComfyUI did not accept the exact job input; no inference submitted")
+        query = urlencode({"filename": name, "type": "input"})
+        code, saved = await self.request("GET", "/view?" + query, limit=len(data))
+        if code != 200 or not hmac.compare_digest(saved, data):
+            raise BridgeError("video input readback did not match; no inference submitted")
+
     async def outputs(self, ident, job):
         code, raw = await self.request("GET", "/history/" + ident)
         history = object_json(raw).get(ident) if code == 200 else None
@@ -109,18 +208,30 @@ class Worker:
                 continue
             name = item.get("filename")
             if (item.get("type") == "output" and item.get("subfolder") == "remote/" + ident
-                    and isinstance(name, str) and name.startswith(job.prefix) and ASSET.fullmatch(name)):
+                    and isinstance(name, str) and name.startswith(job.prefix)
+                    and (re.fullmatch(re.escape(job.prefix) + r"[0-9]{5,8}_\.mp4", name, re.ASCII) if job.video
+                         else ASSET.fullmatch(name))):
                 assets.append(name)
+        if job.video and len(assets) != 1:
+            raise BridgeError("expected one matching MP4 in video job history")
         return assets[:256]
 
     async def handle(self, cmd):
         op = cmd["op"]
         if op == "ping":
             return {"state": "online"}
+        if op == "capabilities":
+            snap = await inventory(self.request)
+            if self.video_enabled:
+                snap["bridge"]["output_formats"].append("mp4")
+                snap["bridge"]["video_profiles"] = ["wan-vace-1.3b-short"]
+            return {"capabilities": snap}
+        if op in DEPS_OPS:
+            return self.dependency_command(cmd)
         ident = cmd["id"]
         result = {"id": ident}
         try:
-            if op == "submit":
+            if op in ("submit", "vace-submit"):
                 await self.submit(cmd, result)
                 return result
             job = self.jobs.get(ident)
@@ -140,13 +251,15 @@ class Worker:
                 job.cancelled |= cancelled
             code, raw = await self.request("GET", path)
             if code == 404 and op != "asset":
-                result["state"] = "cancelled" if job.cancelled else "unknown"
+                result["state"] = job.terminal_state or ("cancelled" if job.cancelled else "unknown")
                 return result
             status = object_json(raw) if code == 200 else {}
             state = status.get("status")
             if status.get("id") != ident or not isinstance(state, str) or state not in STATES:
                 raise BridgeError("invalid local job state")
             result["state"] = state
+            if job.video and state in ("completed", "failed", "cancelled"):
+                job.terminal_state = state
             if state == "in_progress" and job.progress is not None:
                 result["progress"] = job.progress
             if state != "completed":
@@ -161,9 +274,11 @@ class Worker:
                 query = urlencode({"filename": assets[index], "subfolder": "remote/" + ident, "type": "output"})
                 code, raw = await self.request("GET", "/view?" + query, limit=MAX_ASSET)
                 if code != 200:
-                    raise BridgeError("could not download bounded PNG output")
-                png = await asyncio.to_thread(clean_png, raw)
-                result["data"] = base64.b64encode(png).decode("ascii")
+                    raise BridgeError("could not download bounded job output")
+                checked = await asyncio.to_thread(checked_decode if job.video else clean_png, raw)
+                if job.video:
+                    result["format"] = "mp4"
+                result["data"] = base64.b64encode(checked).decode("ascii")
         except BridgeError as exc:
             result["error"] = str(exc)
         return result
@@ -230,7 +345,8 @@ class Worker:
             while renew_at is None or time.time() < renew_at:
                 try:
                     async with self.http.ws_connect(
-                        base + "/v1/worker", headers={"Authorization": "Bearer " + token},
+                        base + "/v1/worker", headers={"Authorization": "Bearer " + token, HEADER: SCHEMA, DEPS_HEADER: "1",
+                                                       VIDEO_HEADER: "1" if self.video_enabled else "0"},
                         max_msg_size=MAX_COMMAND, heartbeat=10, compress=0,
                         timeout=aiohttp.ClientWSTimeout(ws_close=1),
                     ) as ws:

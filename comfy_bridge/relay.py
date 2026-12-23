@@ -5,7 +5,8 @@ from dataclasses import dataclass
 
 from aiohttp import WSMsgType, web
 
-from .common import MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded, command_json, object_json, wire
+from .capabilities import HEADER, SCHEMA
+from .common import DEPS_HEADER, DEPS_OPS, VIDEO_HEADER, MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded, command_json, object_json, wire
 
 
 @dataclass
@@ -13,6 +14,9 @@ class Peer:
     ws: web.WebSocketResponse
     expires: int | None = None
     ready: bool = False
+    supports_capabilities: bool = False
+    supports_dependencies: bool = False
+    supports_video: bool = False
     pending: asyncio.Future | None = None
 
 
@@ -69,7 +73,9 @@ class Relay:
         if self.peer is not None:
             raise web.HTTPConflict(text="a worker is already connected")
         ws = web.WebSocketResponse(max_msg_size=MAX_REPLY, heartbeat=10, timeout=1, compress=False)
-        peer = Peer(ws, expires)
+        peer = Peer(ws, expires, supports_capabilities=request.headers.get(HEADER) == SCHEMA,
+                    supports_dependencies=request.headers.get(DEPS_HEADER) == "1",
+                    supports_video=request.headers.get(VIDEO_HEADER) == "1")
         self.peer = peer
         try:
             remaining = None if expires is None else max(0, expires - time.time())
@@ -82,7 +88,8 @@ class Relay:
                         break
                     try:
                         response = object_json(message.data)
-                        if response.keys() - {"id", "state", "workflow", "progress", "assets", "cancel_requested", "error", "data"}:
+                        if response.keys() - {"id", "state", "workflow", "progress", "assets", "cancel_requested",
+                                              "error", "data", "format", "capabilities", "install_enabled", "packages", "package", "outcome"}:
                             break
                     except BridgeError:
                         break
@@ -115,6 +122,15 @@ class Relay:
             raise web.HTTPServiceUnavailable(text="worker sign-in expired")
         if peer.pending is not None:
             raise web.HTTPConflict(text="worker is busy")
+        if cmd["op"] == "capabilities" and not peer.supports_capabilities:
+            return web.json_response({"error": "update the Comfy Bridge worker to query capabilities"})
+        if cmd["op"] in DEPS_OPS and not peer.supports_dependencies:
+            receipt = {"error": "update the Comfy Bridge worker to manage the local dependency catalog"}
+            if "id" in cmd:
+                receipt["id"] = cmd["id"]
+            return web.json_response(receipt)
+        if cmd["op"] == "vace-submit" and not peer.supports_video:
+            return web.json_response({"id": cmd["id"], "error": "connect a worker with the Wan VACE profile enabled"})
         pending = peer.pending = asyncio.get_running_loop().create_future()
         try:
             async with asyncio.timeout(self.timeout):
@@ -124,6 +140,18 @@ class Relay:
                     raise BridgeError("worker connection closed or invalid job receipt")
                 if "data" in response and cmd["op"] != "asset":
                     raise BridgeError("unexpected asset response")
+                if "format" in response and (cmd["op"] != "asset" or response["format"] != "mp4"
+                                              or not peer.supports_video or not isinstance(response.get("data"), str)):
+                    raise BridgeError("unexpected video asset format")
+                if cmd["op"] == "capabilities":
+                    if set(response) not in ({"capabilities"}, {"error"}) or (
+                        "capabilities" in response and not isinstance(response["capabilities"], dict)
+                    ):
+                        raise BridgeError("invalid capabilities response")
+                elif "capabilities" in response:
+                    raise BridgeError("unexpected capabilities response")
+                if cmd["op"] not in DEPS_OPS and response.keys() & {"install_enabled", "packages", "package", "outcome"}:
+                    raise BridgeError("unexpected dependency response")
                 raw = wire(response)
                 if len(raw) > MAX_REPLY:
                     raise BridgeError("response exceeds limit")

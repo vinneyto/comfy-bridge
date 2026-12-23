@@ -16,12 +16,15 @@ from aiohttp import web
 
 from . import __version__
 from .common import (
-    MAX_ASSET, MAX_COMMAND, MAX_REPLY, TOKEN, WORKFLOW_TITLE, BridgeError, bounded, clean_png,
+    MAX_ASSET, MAX_COMMAND, MAX_REPLY, MAX_VIDEO_INPUT, MAX_VIDEO_REFERENCE, NO_JOB_OPS, OPS, TOKEN,
+    WORKFLOW_TITLE, BridgeError, bounded, clean_png,
     command_json, loopback, object_json, origin, read_file, session, wire, write_new,
 )
 from .oidc import OIDC, RELAY, browser_login
+from .dependencies import Installer
 from .relay import Relay
 from .worker import Worker
+from .video import clean_mp4
 
 LOCAL_RELAY = "http://127.0.0.1:8765"
 LOCAL_COMFY = "http://127.0.0.1:8188"
@@ -106,14 +109,21 @@ def build_submit(ident, graph, editor, name=None):
 def save_asset(result, path):
     data = result.get("data")
     if not isinstance(data, str):
-        raise BridgeError("relay did not return a PNG")
+        raise BridgeError("relay did not return an asset")
     try:
         image = base64.b64decode(data, validate=True)
     except ValueError:
         raise BridgeError("relay returned invalid base64") from None
     if not image or len(image) > MAX_ASSET:
         raise BridgeError("asset size is invalid")
-    write_new(path, clean_png(image))
+    if result.get("format") == "mp4":
+        if Path(path).suffix.lower() != '.mp4':
+            raise BridgeError("video output requires an .mp4 filename")
+        write_new(path, clean_mp4(image))
+    elif "format" in result:
+        raise BridgeError("unknown output format")
+    else:
+        write_new(path, clean_png(image))
 
 
 async def smoke(http, args):
@@ -197,16 +207,29 @@ async def run(args):
             await asyncio.Event().wait()
         return
     async with session() as http:
-        if args.command == "worker":
+        if args.command == "inspect":
             worker = Worker(args.comfy, http)
+            show(await worker.handle({"op": "capabilities"}))
+        elif args.command == "worker":
+            enabled = args.dependency_catalog is not None
+            if enabled != bool(args.models_dir or args.custom_nodes_dir):
+                raise BridgeError("enable dependency install with a catalog and explicit local install directory")
+            installer = Installer(args.dependency_catalog, args.models_dir, args.custom_nodes_dir) if enabled else None
+            worker = Worker(args.comfy, http, installer=installer, video_enabled=args.enable_vace)
             base = origin(args.relay or (LOCAL_RELAY if args.token_file else RELAY))
             await worker.probe()
-            if loopback(urlsplit(base).hostname):
-                await worker.serve(base, access_token(args.token_file))
-            else:
-                if base != RELAY or args.token_file:
-                    raise BridgeError("public worker sign-in requires Authentik on the configured Comfy Bridge")
-                await run_oidc_worker(worker, base, await OIDC.discover(http))
+            try:
+                if loopback(urlsplit(base).hostname):
+                    await worker.serve(base, access_token(args.token_file))
+                else:
+                    if base != RELAY or args.token_file:
+                        raise BridgeError("public worker sign-in requires Authentik on the configured Comfy Bridge")
+                    await run_oidc_worker(worker, base, await OIDC.discover(http))
+            finally:
+                if worker.dependency_task is not None and not worker.dependency_task.done():
+                    worker.dependency_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker.finish_dependencies()
         elif args.command == "smoke":
             if args.out.exists() or args.out.is_symlink():
                 raise BridgeError("choose a new output file; existing files are not overwritten")
@@ -220,16 +243,27 @@ async def run(args):
                 ident = ident or str(uuid4())
                 name = args.name or Path(args.editor).stem.removesuffix("-editor").replace("_", " ")
                 cmd = build_submit(ident, args.graph, args.editor, name)
+            elif op == "vace-submit":
+                if not args.clip or not args.reference or not args.prompt:
+                    raise BridgeError("vace-submit requires --clip, --reference and --prompt")
+                ident = ident or str(uuid4())
+                clip = clean_mp4(read_file(args.clip, MAX_VIDEO_INPUT))
+                cmd = {"op": op, "id": ident, "clip": base64.b64encode(clip).decode("ascii"),
+                       "reference": base64.b64encode(read_file(args.reference, MAX_VIDEO_REFERENCE)).decode("ascii"),
+                       "prompt": args.prompt}
             else:
                 cmd = {"op": "status" if op == "watch" else op}
-                if op != "ping":
+                if op not in NO_JOB_OPS:
                     cmd["id"] = ident
+                if op == "deps-install":
+                    ident = cmd["id"] = ident or str(uuid4())
+                    cmd["package"] = args.package
                 if op == "asset":
                     if not args.out:
                         raise BridgeError("asset requires --out")
                     cmd["asset"] = args.index
             command_json(wire(cmd))
-            if op == "submit":
+            if op in ("submit", "deps-install", "vace-submit"):
                 print(f"Job ID: {ident}", file=sys.stderr)
             token = access_token(args.token_file)
             while True:
@@ -258,13 +292,23 @@ def parser():
     worker.add_argument("-relay", "--relay", help="default: public Authentik relay (loopback when using a token file)")
     worker.add_argument("-comfy", "--comfy", default=LOCAL_COMFY)
     worker.add_argument("-token-file", "--token-file")
+    worker.add_argument("--dependency-catalog", type=Path, help="owner-approved local package catalog (opt-in)")
+    worker.add_argument("--models-dir", type=Path, help="local ComfyUI models root")
+    worker.add_argument("--custom-nodes-dir", type=Path, help="local ComfyUI custom_nodes root")
+    worker.add_argument("--enable-vace", action="store_true", help="opt in to the fixed short Wan VACE video profile")
+    inspect = sub.add_parser("inspect", help="read local ComfyUI capabilities without a relay or token")
+    inspect.add_argument("--comfy", default=LOCAL_COMFY)
     ctl = sub.add_parser("ctl", help="send an operator command")
     ctl.add_argument("-relay", "--relay", default=LOCAL_RELAY)
     ctl.add_argument("-token-file", "--token-file")
-    ctl.add_argument("-op", "--op", default="ping", choices=["ping", "submit", "status", "watch", "cancel", "asset"])
+    ctl.add_argument("-op", "--op", default="ping", choices=sorted(OPS | {"watch"}))
     for flag in ("id", "graph", "editor", "out"):
         ctl.add_argument("-" + flag, "--" + flag)
     ctl.add_argument("--name", help="display name for a submitted workflow (default: editor filename)")
+    ctl.add_argument("--package", help="ID from the worker's local catalog for deps-install")
+    ctl.add_argument("--clip", type=Path, help="normalized silent H.264 MP4 for vace-submit")
+    ctl.add_argument("--reference", type=Path, help="768x432 JPEG for vace-submit")
+    ctl.add_argument("--prompt", help="wardrobe edit prompt for vace-submit")
     ctl.add_argument("-index", "--index", type=int, default=0)
     local = sub.add_parser("smoke", help="test the whole bridge against your running ComfyUI")
     local.add_argument("--comfy", default=LOCAL_COMFY)

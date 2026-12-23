@@ -28,7 +28,14 @@ NODES = {
     "EmptyImage", "SaveImage", "LoadImageBase64Nak", *MODELS,
 }
 LIMITS = {"width": 2048, "height": 2048, "batch_size": 1, "steps": 40, "resolution.megapixels": 2}
-OPS = {"ping", "submit", "status", "cancel", "asset"}
+PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", re.ASCII)
+DEPS_HEADER = "X-Comfy-Bridge-Dependencies"
+VIDEO_HEADER = "X-Comfy-Bridge-Vace"
+MAX_VIDEO_INPUT = 4 << 20
+MAX_VIDEO_REFERENCE = 1 << 20
+DEPS_OPS = {"deps-list", "deps-install", "deps-status"}
+NO_JOB_OPS = {"ping", "capabilities", "deps-list"}
+OPS = NO_JOB_OPS | DEPS_OPS | {"submit", "vace-submit", "status", "cancel", "asset"}
 WORKFLOW_TITLE = "comfy_bridge_title"
 
 
@@ -94,7 +101,7 @@ def command_json(raw):
     if not isinstance(op, str) or op not in OPS:
         raise BridgeError("unknown command")
     keys = {"op"}
-    if op != "ping":
+    if op not in NO_JOB_OPS:
         keys.add("id")
         ident = data.get("id")
         if not isinstance(ident, str) or not UUID.fullmatch(ident):
@@ -103,6 +110,22 @@ def command_json(raw):
         keys |= {"graph", "editor"}
         if not isinstance(data.get("graph"), dict) or not isinstance(data.get("editor"), dict):
             raise BridgeError("submit requires API and editor graphs")
+    if op == "vace-submit":
+        keys |= {"clip", "reference", "prompt"}
+        for field, limit in (("clip", MAX_VIDEO_INPUT), ("reference", MAX_VIDEO_REFERENCE)):
+            value = data.get(field)
+            if not isinstance(value, str) or not 1 <= len(value) <= 4 * ((limit + 2) // 3) or not value.isascii():
+                raise BridgeError("expected bounded inline MP4 and JPEG inputs")
+        text = data.get("prompt")
+        if (not isinstance(text, str) or not text.strip() or len(text) > 1600 or "embedding:" in text.casefold()
+                or any(ord(c) < 32 and c not in "\n\t" for c in text)
+                or any(0xd800 <= ord(c) <= 0xdfff for c in text)):
+            raise BridgeError("expected bounded plain-text video prompt without embedding references")
+    if op == "deps-install":
+        keys.add("package")
+        package = data.get("package")
+        if not isinstance(package, str) or not PACKAGE.fullmatch(package):
+            raise BridgeError("invalid local catalog package ID")
     if op == "asset":
         keys.add("asset")
         idx = data.get("asset", 0)

@@ -1,0 +1,34 @@
+{
+  "wan-vace-1_3b": {
+    "kind": "model",
+    "folder": "diffusion_models",
+    "name": "wan2.1_vace_1.3B_fp16.safetensors",
+    "url": "https://huggingface.co/Comfy-Org/Wan-2.1/resolve/ddc3310a3aea914622253a6ef0f14b114ef62f3d/split_files/diffusion_models/wan2.1_vace_1.3B_fp16.safetensors",
+    "size": 4309519800,
+    "sha256": "640ccc0577e6a5d4bb15cd91b11b699ef914fc55f126c5a1c544e152130784f2"
+  },
+  "wan-vace-vae": {
+    "kind": "model",
+    "folder": "vae",
+    "name": "wan_2.1_vae.safetensors",
+    "url": "https://huggingface.co/Comfy-Org/Wan-2.1/resolve/ddc3310a3aea914622253a6ef0f14b114ef62f3d/split_files/vae/wan_2.1_vae.safetensors",
+    "size": 253815318,
+    "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"
+  },
+  "wan-vace-umt5": {
+    "kind": "model",
+    "folder": "text_encoders",
+    "name": "umt5_xxl_fp16.safetensors",
+    "url": "https://huggingface.co/Comfy-Org/Wan-2.1/resolve/ddc3310a3aea914622253a6ef0f14b114ef62f3d/split_files/text_encoders/umt5_xxl_fp16.safetensors",
+    "size": 11366399385,
+    "sha256": "7b8850f1961e1cf8a77cca4c964a358d303f490833c6c087d0cff4b2f99db2af"
+  },
+  "wan-vace-causvid": {
+    "kind": "model",
+    "folder": "loras",
+    "name": "Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors",
+    "url": "https://huggingface.co/Kijai/WanVideo_comfy/resolve/8260d429d19fd7a72304cad059160b95d843913f/Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors",
+    "size": 91233416,
+    "sha256": "8e5331e780ffb16520bf1ff7ba90188ebd271a4698e5be8e618800e809cca704"
+  }
+}
