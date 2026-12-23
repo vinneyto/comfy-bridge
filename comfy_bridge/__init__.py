@@ -1,3 +1,3 @@
 """Private relay and worker for local ComfyUI."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

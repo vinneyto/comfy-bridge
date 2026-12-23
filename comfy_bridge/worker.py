@@ -14,6 +14,7 @@ from .common import (
     ASSET, MAX_ASSET, MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded,
     clean_png, command_json, graph_for_job, object_json, origin, validate_editor, wire,
 )
+from .oidc import RELAY, TOKEN_SHAPE
 
 LOG = logging.getLogger(__name__)
 STATES = {"pending", "in_progress", "completed", "failed", "cancelled"}
@@ -196,9 +197,9 @@ class Worker:
                 pass
             await asyncio.sleep(RECONNECT)
 
-    async def serve(self, relay_base, token):
+    async def serve(self, relay_base, token, *, oidc=False):
         base = origin(relay_base)
-        if not TOKEN.fullmatch(token):
+        if not (base == RELAY and TOKEN_SHAPE.fullmatch(token) if oidc else TOKEN.fullmatch(token)):
             raise BridgeError("invalid worker token")
         monitor = asyncio.create_task(self.monitor())
         try:

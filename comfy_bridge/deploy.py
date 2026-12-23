@@ -9,12 +9,30 @@ from pathlib import Path
 from aiohttp import web
 
 from .__main__ import access_token, serve_app
+from .common import BridgeError, UUID, read_file, session
+from .oidc import OIDC
 from .relay import Relay
 
 
 async def deploy(args):
-    relay = Relay(access_token(args.credentials / "operator.token"),
-                  access_token(args.credentials / "worker.token"))
+    owner = read_file(args.credentials / "owner.sub", 128).decode("ascii").strip()
+    if not UUID.fullmatch(owner):
+        raise BridgeError("missing or invalid immutable Authentik owner subject")
+    async with session() as http:
+        oidc = await OIDC.discover(http)
+
+        async def authenticate(token):
+            try:
+                claims = await oidc.verify_access(token, owner=owner, check_live=True)
+            except BridgeError:
+                raise web.HTTPUnauthorized() from None
+            return claims["exp"]
+
+        relay = Relay(access_token(args.credentials / "operator.token"), None, worker_auth=authenticate)
+        await listen(args, relay)
+
+
+async def listen(args, relay):
     edge_ip = ipaddress.IPv4Address(args.edge_ip)
     peer_ip = ipaddress.IPv4Address(args.edge_peer)
     if (not edge_ip.is_private or edge_ip.is_loopback or not peer_ip.is_private

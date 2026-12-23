@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import time
 from dataclasses import dataclass
 
 from aiohttp import WSMsgType, web
@@ -10,17 +11,20 @@ from .common import MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded, command
 @dataclass
 class Peer:
     ws: web.WebSocketResponse
+    expires: int | None = None
     ready: bool = False
     pending: asyncio.Future | None = None
 
 
 class Relay:
-    def __init__(self, operator_token, worker_token, *, timeout=29):
-        if not (TOKEN.fullmatch(operator_token) and TOKEN.fullmatch(worker_token)
-                and not hmac.compare_digest(operator_token, worker_token)):
+    def __init__(self, operator_token, worker_token, *, timeout=29, worker_auth=None):
+        legacy = worker_auth is None and isinstance(worker_token, str) and TOKEN.fullmatch(worker_token)
+        oidc = worker_auth is not None and worker_token is None
+        if not (TOKEN.fullmatch(operator_token) and (oidc or (legacy and not hmac.compare_digest(operator_token, worker_token)))):
             raise BridgeError("relay requires distinct worker and operator tokens")
         self.operator = "Bearer " + operator_token
-        self.worker = "Bearer " + worker_token
+        self.worker = "Bearer " + worker_token if legacy else None
+        self.worker_auth = worker_auth
         self.peer = None
         self.timeout = timeout
         self.app = web.Application(client_max_size=MAX_COMMAND)
@@ -29,11 +33,17 @@ class Relay:
         self.app.on_shutdown.append(self.shutdown)
 
     @staticmethod
-    def authorize(request, expected):
+    def credentials(request):
         if "Origin" in request.headers or "Sec-Fetch-Site" in request.headers:
             raise web.HTTPForbidden()
         values = request.headers.getall("Authorization", [])
-        if len(values) != 1 or not hmac.compare_digest(values[0].encode(), expected.encode()):
+        if len(values) != 1 or not values[0].startswith("Bearer "):
+            raise web.HTTPUnauthorized()
+        return values[0]
+
+    @classmethod
+    def authorize(cls, request, expected):
+        if not hmac.compare_digest(cls.credentials(request).encode(), expected.encode()):
             raise web.HTTPUnauthorized()
 
     async def retire(self, peer):
@@ -48,26 +58,38 @@ class Relay:
             await self.retire(self.peer)
 
     async def connect(self, request):
-        self.authorize(request, self.worker)
+        expires = None
+        if self.worker_auth is None:
+            self.authorize(request, self.worker)
+        else:
+            token = self.credentials(request)[7:]
+            expires = await self.worker_auth(token)
+            if type(expires) is not int or expires <= time.time():
+                raise web.HTTPUnauthorized()
         if self.peer is not None:
             raise web.HTTPConflict(text="a worker is already connected")
         ws = web.WebSocketResponse(max_msg_size=MAX_REPLY, heartbeat=10, timeout=1, compress=False)
-        peer = Peer(ws)
+        peer = Peer(ws, expires)
         self.peer = peer
         try:
-            await ws.prepare(request)
-            peer.ready = True
-            async for message in ws:
-                pending = peer.pending
-                if message.type != WSMsgType.TEXT or pending is None or pending.done():
-                    break
-                try:
-                    response = object_json(message.data)
-                    if response.keys() - {"id", "state", "workflow", "progress", "assets", "cancel_requested", "error", "data"}:
+            remaining = None if expires is None else max(0, expires - time.time())
+            async with asyncio.timeout(remaining):
+                await ws.prepare(request)
+                peer.ready = True
+                async for message in ws:
+                    pending = peer.pending
+                    if message.type != WSMsgType.TEXT or pending is None or pending.done():
                         break
-                except BridgeError:
-                    break
-                pending.set_result(response)
+                    try:
+                        response = object_json(message.data)
+                        if response.keys() - {"id", "state", "workflow", "progress", "assets", "cancel_requested", "error", "data"}:
+                            break
+                    except BridgeError:
+                        break
+                    pending.set_result(response)
+        except TimeoutError:
+            if not ws.prepared:
+                raise web.HTTPUnauthorized() from None
         finally:
             await self.retire(peer)
         return ws
@@ -89,6 +111,8 @@ class Relay:
         peer = self.peer
         if peer is None or not peer.ready or peer.ws.closed:
             raise web.HTTPServiceUnavailable(text="no worker connected")
+        if peer.expires is not None and peer.expires <= time.time():
+            raise web.HTTPServiceUnavailable(text="worker sign-in expired")
         if peer.pending is not None:
             raise web.HTTPConflict(text="worker is busy")
         pending = peer.pending = asyncio.get_running_loop().create_future()

@@ -5,8 +5,10 @@ import getpass
 import logging
 import secrets
 import sys
+import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import aiohttp
@@ -17,6 +19,7 @@ from .common import (
     MAX_ASSET, MAX_COMMAND, MAX_REPLY, TOKEN, BridgeError, bounded, clean_png,
     command_json, loopback, object_json, origin, read_file, session, wire, write_new,
 )
+from .oidc import OIDC, RELAY, browser_login
 from .relay import Relay
 from .worker import Worker
 
@@ -162,8 +165,27 @@ async def run(args):
     async with session() as http:
         if args.command == "worker":
             worker = Worker(args.comfy, http)
+            base = origin(args.relay or (LOCAL_RELAY if args.token_file else RELAY))
             await worker.probe()
-            await worker.serve(args.relay, access_token(args.token_file))
+            if loopback(urlsplit(base).hostname):
+                await worker.serve(base, access_token(args.token_file))
+            else:
+                if base != RELAY or args.token_file:
+                    raise BridgeError("public worker sign-in requires Authentik on the configured Comfy Bridge")
+                oidc = await OIDC.discover(http)
+                while True:
+                    token, expires = await browser_login(oidc)
+                    try:
+                        async with asyncio.timeout(max(0, expires - time.time())):
+                            await worker.serve(base, token, oidc=True)
+                    except TimeoutError:
+                        pass
+                    except BridgeError:
+                        if time.time() < expires:
+                            raise
+                    finally:
+                        del token
+                    print("Worker sign-in expired; opening Authentik again.", flush=True)
         elif args.command == "smoke":
             if args.out.exists() or args.out.is_symlink():
                 raise BridgeError("choose a new output file; existing files are not overwritten")
@@ -211,7 +233,7 @@ def parser():
     relay.add_argument("-operator-token-file", "--operator-token-file", required=True)
     relay.add_argument("-worker-token-file", "--worker-token-file", required=True)
     worker = sub.add_parser("worker", help="connect the running local ComfyUI to the relay")
-    worker.add_argument("-relay", "--relay", default=LOCAL_RELAY)
+    worker.add_argument("-relay", "--relay", help="default: public Authentik relay (loopback when using a token file)")
     worker.add_argument("-comfy", "--comfy", default=LOCAL_COMFY)
     worker.add_argument("-token-file", "--token-file")
     ctl = sub.add_parser("ctl", help="send an operator command")
