@@ -14,11 +14,12 @@ from yarl import URL
 
 from .capabilities import HEADER, SCHEMA, inventory
 from .common import (
-    ASSET, DEPS_HEADER, DEPS_OPS, MAX_ASSET, MAX_COMMAND, MAX_REPLY, MAX_VIDEO_INPUT, MAX_VIDEO_REFERENCE,
+    ASSET, DEPS_HEADER, DEPS_OPS, GEOMETRY_FORMATS, GEOMETRY_HEADER, MAX_ASSET, MAX_COMMAND, MAX_REPLY, MAX_VIDEO_INPUT, MAX_VIDEO_REFERENCE,
     RUNTIME_MODEL_HEADER, TOKEN, VIDEO_HEADER, WORKFLOW_HEADER, BridgeError, bounded,
     clean_png, command_json, graph_for_job, object_json, origin, validate_editor, wire, workflow_path,
 )
 from .oidc import RELAY, TOKEN_SHAPE
+from .geometry_assets import validate_geometry_asset
 from .video import OUTPUT_NODE, checked_decode, graph_and_editor, names, prepare_media
 from .workflow_media import (
     OutputProfile, capability as workflow_capability, normalize_workflow_output, prepare_workflow, require_core_registry,
@@ -40,10 +41,16 @@ class Job:
     video: bool = False
     terminal_state: str | None = None
     workflow_profile: OutputProfile | None = None
+    geometry_format: str | None = None
+
+    @property
+    def declarative(self):
+        return self.workflow_profile is not None or self.geometry_format is not None
 
 
 class Worker:
-    def __init__(self, base, http, *, installer=None, video_enabled=False, workflow_enabled=False):
+    def __init__(self, base, http, *, installer=None, video_enabled=False, workflow_enabled=False,
+                 geometry_enabled=False):
         self.base = origin(base, local_only=True)
         self.http = http
         self.client_id = str(uuid4())
@@ -54,6 +61,9 @@ class Worker:
         self.dependency_task = None
         self.video_enabled = video_enabled
         self.workflow_enabled = workflow_enabled
+        if geometry_enabled and not workflow_enabled:
+            raise BridgeError("3D workflows require --enable-workflow-submit")
+        self.geometry_enabled = geometry_enabled
 
     async def finish_dependencies(self):
         if self.dependency_task is not None:
@@ -172,11 +182,11 @@ class Worker:
         ident = cmd["id"]
         self.require_fresh_job(ident)
         previous = next(((oid, j) for oid, j in reversed(self.jobs.items())
-                         if j.workflow_profile is not None and j.submitted), None)
+                         if j.declarative and j.submitted), None)
         await self.require_previous_finished(previous, "declarative workflow")
-        plan = await asyncio.to_thread(prepare_workflow, cmd)
-        await require_core_registry(self.request, plan.graph)
-        video = plan.profile[3] is not None
+        plan = await asyncio.to_thread(prepare_workflow, cmd, geometry_enabled=self.geometry_enabled)
+        await require_core_registry(self.request, plan.graph, geometry=plan.geometry_format is not None)
+        video = plan.profile is not None and plan.profile[3] is not None
         if video:
             await self.require_video_idle()
         code, _ = await self.request("GET", "/api/jobs/" + ident, limit=2 << 20)
@@ -187,7 +197,7 @@ class Worker:
         payload = self.prompt_payload(ident, plan.graph)
         # No editor save and no caller-provided extra_data; only the compiled prompt.
         job = Job(None, plan.output, plan.graph[plan.output]['inputs']['filename_prefix'].rsplit('/', 1)[1] + '_',
-                  video=video, workflow_profile=plan.profile)
+                  video=video, workflow_profile=plan.profile, geometry_format=plan.geometry_format)
         self.jobs[ident] = job
         for name, data, mime in plan.uploads:
             await self.upload_input(name, data, mime)
@@ -271,15 +281,15 @@ class Worker:
         history = object_json(raw).get(ident) if code == 200 else None
         outputs = history.get("outputs") if isinstance(history, dict) else None
         node = outputs.get(job.output_node) if isinstance(outputs, dict) else None
-        images = node.get("images") if isinstance(node, dict) else None
-        if not isinstance(images, list):
+        entries = node.get("3d" if job.geometry_format else "images") if isinstance(node, dict) else None
+        if not isinstance(entries, list):
             raise BridgeError("could not verify output history")
         strict_pattern = None
-        if job.video or job.workflow_profile is not None:
-            suffix = 'mp4' if job.video else 'png'
+        if job.video or job.declarative:
+            suffix = job.geometry_format or ('mp4' if job.video else 'png')
             strict_pattern = re.compile(re.escape(job.prefix) + rf"[0-9]{{5,8}}_\.{suffix}", re.ASCII)
         assets = []
-        for item in images:
+        for item in entries:
             if not isinstance(item, dict):
                 continue
             name = item.get("filename")
@@ -287,7 +297,7 @@ class Worker:
                     and isinstance(name, str) and name.startswith(job.prefix)
                     and (strict_pattern or ASSET).fullmatch(name)):
                 assets.append(name)
-        if job.workflow_profile is not None and (len(images) != 1 or len(assets) != 1):
+        if job.declarative and (len(entries) != 1 or len(assets) != 1):
             raise BridgeError("expected exactly one matching job output in workflow history")
         if job.video and len(assets) != 1:
             raise BridgeError("expected one matching MP4 in video job history")
@@ -310,6 +320,9 @@ class Worker:
                 snap["bridge"]["workflow_submit"] = workflow_capability()
                 if "mp4" not in snap["bridge"]["output_formats"]:
                     snap["bridge"]["output_formats"].append("mp4")
+            if self.geometry_enabled and snap.get("system", {}).get("comfyui_version") == "0.48.0":
+                snap["bridge"]["output_formats"].extend(sorted(GEOMETRY_FORMATS))
+                snap["bridge"]["geometry_workflows"] = {"enabled": True, "max_asset_bytes": MAX_ASSET}
             return {"capabilities": snap}
         if op in DEPS_OPS:
             return self.dependency_command(cmd)
@@ -347,7 +360,7 @@ class Worker:
             if status.get("id") != ident or not isinstance(state, str) or state not in STATES:
                 raise BridgeError("invalid local job state")
             result["state"] = state
-            if (job.video or job.workflow_profile is not None) and state in ("completed", "failed", "cancelled"):
+            if (job.video or job.declarative) and state in ("completed", "failed", "cancelled"):
                 job.terminal_state = state
             if state == "in_progress" and job.progress is not None:
                 result["progress"] = job.progress
@@ -364,7 +377,10 @@ class Worker:
                 code, raw = await self.request("GET", "/view?" + query, limit=MAX_ASSET)
                 if code != 200:
                     raise BridgeError("could not download bounded job output")
-                if job.workflow_profile is not None:
+                if job.geometry_format is not None:
+                    checked = await asyncio.to_thread(validate_geometry_asset, raw, job.geometry_format)
+                    result["format"] = job.geometry_format
+                elif job.workflow_profile is not None:
                     checked = await asyncio.to_thread(normalize_workflow_output, raw, job.workflow_profile)
                 else:
                     checked = await asyncio.to_thread(checked_decode if job.video else clean_png, raw)
@@ -440,6 +456,7 @@ class Worker:
                         base + "/v1/worker", headers={"Authorization": "Bearer " + token, HEADER: SCHEMA, DEPS_HEADER: "1",
                                                        VIDEO_HEADER: "1" if self.video_enabled else "0",
                                                        WORKFLOW_HEADER: "1" if self.workflow_enabled else "0",
+                                                       GEOMETRY_HEADER: "1" if self.geometry_enabled else "0",
                                                        RUNTIME_MODEL_HEADER: "1" if self.runtime_models else "0"},
                         max_msg_size=MAX_COMMAND, heartbeat=10, compress=0,
                         timeout=aiohttp.ClientWSTimeout(ws_close=1),

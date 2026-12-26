@@ -7,7 +7,8 @@ from aiohttp import WSMsgType, web
 
 from .capabilities import HEADER, SCHEMA
 from .common import (
-    DEPS_HEADER, DEPS_OPS, RUNTIME_MODEL_HEADER, VIDEO_HEADER, WORKFLOW_HEADER, MAX_COMMAND, MAX_REPLY,
+    DEPS_HEADER, DEPS_OPS, GEOMETRY_FORMATS, GEOMETRY_HEADER, RUNTIME_MODEL_HEADER, VIDEO_HEADER, WORKFLOW_HEADER,
+    MAX_COMMAND, MAX_REPLY,
     TOKEN, BridgeError, bounded, command_json, object_json, wire,
 )
 
@@ -22,6 +23,7 @@ class Peer:
     supports_video: bool = False
     supports_runtime_models: bool = False
     supports_workflow: bool = False
+    supports_geometry: bool = False
     pending: asyncio.Future | None = None
 
 
@@ -82,7 +84,8 @@ class Relay:
                     supports_dependencies=request.headers.get(DEPS_HEADER) == "1",
                     supports_video=request.headers.get(VIDEO_HEADER) == "1",
                     supports_runtime_models=request.headers.get(RUNTIME_MODEL_HEADER) == "1",
-                    supports_workflow=request.headers.get(WORKFLOW_HEADER) == "1")
+                    supports_workflow=request.headers.get(WORKFLOW_HEADER) == "1",
+                    supports_geometry=request.headers.get(GEOMETRY_HEADER) == "1")
         self.peer = peer
         try:
             remaining = None if expires is None else max(0, expires - time.time())
@@ -151,10 +154,14 @@ class Relay:
                     raise BridgeError("worker connection closed or invalid job receipt")
                 if "data" in response and cmd["op"] != "asset":
                     raise BridgeError("unexpected asset response")
-                if "format" in response and (cmd["op"] != "asset" or response["format"] != "mp4"
-                                              or not (peer.supports_video or peer.supports_workflow)
-                                              or not isinstance(response.get("data"), str)):
-                    raise BridgeError("unexpected video asset format")
+                if "format" in response:
+                    fmt = response["format"]
+                    approved = isinstance(fmt, str) and (
+                        (fmt == "mp4" and (peer.supports_video or peer.supports_workflow))
+                        or (fmt in GEOMETRY_FORMATS and peer.supports_workflow and peer.supports_geometry)
+                    )
+                    if cmd["op"] != "asset" or not approved or not isinstance(response.get("data"), str):
+                        raise BridgeError("unexpected typed asset format")
                 if cmd["op"] == "capabilities":
                     if set(response) not in ({"capabilities"}, {"error"}) or (
                         "capabilities" in response and not isinstance(response["capabilities"], dict)

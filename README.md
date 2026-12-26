@@ -232,6 +232,38 @@ uv run --locked python -m comfy_bridge ctl --token-file "$op" --op deps-watch --
 
 `capabilities.bridge.dependency_catalog_reload` и `capabilities.bridge.runtime_model_install` отражают opt-in. Как и для локального каталога, receipt привязан к UUID установки, а не к имени файла. Новый UUID нужен для другой установки; завершение не означает, что ComfyUI зарегистрировал или успешно использовал модель.
 
+## 3D из одной фотографии через мост
+
+Обнови relay и CLI на операторской стороне. После завершения активных загрузок останови только worker, обнови его checkout и запусти из клона:
+
+```sh
+git pull --ff-only origin main
+uv run --locked ./scripts/mac-worker --enable-geometry
+```
+
+В ручном запуске нужны оба флага: `--enable-workflow-submit --enable-geometry`. Графы рассчитаны на ComfyUI **0.48.0**. Обновлять или перезапускать сам ComfyUI не требуется для изменения протокола моста. `capabilities.bridge.geometry_workflows` показывает opt-in и лимит результата; наличие нод, весов и успешный рендер проверяются отдельно.
+
+На стороне оператора (`op` — путь к локальному токену оператора):
+
+```sh
+# Меш Hunyuan3D v2.1, без текстуры
+uv run --locked python -m comfy_bridge ctl --token-file "$op" --op workflow-submit \
+  --graph examples/workflow-hunyuan3d-api.json --media photo:jpeg=portrait.jpg
+# Подставь UUID из строки Job ID:
+uv run --locked python -m comfy_bridge ctl --token-file "$op" --op watch --id JOB_ID
+uv run --locked python -m comfy_bridge ctl --token-file "$op" --op asset --id JOB_ID --out portrait.glb
+```
+
+Для Gaussian splat используй `examples/workflow-triposplat-api.json` и выход `portrait.spz`. Граф использует `triposplat_fp16.safetensors`, `triposplat_vae_decoder_fp16.safetensors`, `dino_v3_vit_h.safetensors`, `flux2-vae.safetensors` и BiRefNet для удаления фона. Если BiRefNet отсутствует, при включённом `--allow-runtime-models` его можно установить из закреплённого дескриптора:
+
+```sh
+uv run --locked python -m comfy_bridge ctl --token-file "$op" --op deps-install-model \
+  --model-descriptor examples/birefnet-model.json
+uv run --locked python -m comfy_bridge ctl --token-file "$op" --op deps-watch --id INSTALL_JOB_ID
+```
+
+Разрешены только два проверенных графа, один JPEG/PNG на входе и один файл на выходе. После завершения worker читает файл только по результату проверенного `SaveGLB` в `output/remote/<UUID>/`, валидирует содержимое и возвращает его через существующий `asset`. Лимит — 12 МиБ, relay не открывает новые маршруты. CLI не перезаписывает существующий файл. Из одной фотографии невидимые ракурсы достраиваются моделью.
+
 ## Границы прототипа
 
 - Один доверенный Mac и один оператор. Наружу открыт только `/v1/worker` за WSS. Для оператора по-прежнему отдельный локальный токен; его API и локальный ComfyUI снаружи недоступны. Нет удалённого шелла и произвольного чтения файлов. Установка ограничена локально разрешёнными каталогами установки, закреплёнными моделями и, для кода, локально одобренным каталогом.

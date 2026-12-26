@@ -8,6 +8,7 @@ from types import MappingProxyType
 from PIL import Image, ImageOps
 
 from .common import MAX_ASSET, MAX_VIDEO_INPUT, BridgeError, object_json, wire
+from .geometry_workflows import GEOMETRY_MODULES, compile_geometry
 from .video import (
     WORKFLOW_MAX_FPS, WORKFLOW_MAX_FRAMES, WORKFLOW_MAX_SIDE, WORKFLOW_SHORT_SIDE,
     checked_decode, clip_info, decode_media, workflow_video_profile,
@@ -41,7 +42,7 @@ CORE_MODULES = MappingProxyType({
 })
 
 
-async def require_core_registry(request, graph):
+async def require_core_registry(request, graph, *, geometry=False):
     # The input is already compiled; routes are fixed and data is never exposed to the operator.
     (sc, sr), (nc, nr) = await asyncio.gather(request('GET', '/system_stats', limit=256 << 10),
                                               request('GET', '/object_info', limit=16 << 20))
@@ -53,7 +54,7 @@ async def require_core_registry(request, graph):
     registry = await asyncio.to_thread(object_json, nr)
     for kind in sorted({node['class_type'] for node in graph.values()}):
         item = registry.get(kind)
-        module = CORE_MODULES.get(kind)
+        module = (GEOMETRY_MODULES.get(kind) if geometry else None) or CORE_MODULES.get(kind)
         if (module is None or not isinstance(item, dict) or item.get('name') != kind
                 or item.get('python_module') != module or item.get('api_node', False) is not False):
             raise BridgeError(f'local registry is missing the reviewed core class {kind}')
@@ -89,11 +90,12 @@ def normalize_still(raw, format, limit, *, expected=None):
 class WorkflowPlan:
     graph: dict
     output: str
-    profile: OutputProfile
+    profile: OutputProfile | None
     uploads: tuple[tuple[str, bytes, str], ...]
+    geometry_format: str | None = None
 
 
-def prepare_workflow(cmd):
+def prepare_workflow(cmd, *, geometry_enabled=False):
     if cmd.keys() - {'op', 'id', 'graph', 'media'}:
         raise BridgeError('unexpected declarative workflow field')
     graph, ident = cmd['graph'], cmd['id']
@@ -102,6 +104,13 @@ def prepare_workflow(cmd):
     manifest = cmd.get('media', {})
     if type(manifest) is not dict or len(manifest) > POLICY.max_media:
         raise BridgeError('invalid workflow media manifest size')
+    geometry = any(isinstance(n, dict) and n.get('class_type') == 'SaveGLB' for n in graph.values())
+    if geometry and not geometry_enabled:
+        raise BridgeError('3D workflows are disabled on this worker')
+    if geometry and (len(manifest) != 1 or any(
+        not isinstance(item, dict) or item.get('format') not in ('png', 'jpeg') for item in manifest.values()
+    )):
+        raise BridgeError('3D workflows require exactly one PNG or JPEG input')
     packed, total, clips = [], 0, 0
     for alias, item in manifest.items():
         if type(item) is not dict or item.keys() != {'format', 'data'} or type(item['format']) is not str:
@@ -136,6 +145,9 @@ def prepare_workflow(cmd):
         descriptors[alias] = asset
         uploads.append((name, normalized, MIME[format]))
 
+    if geometry:
+        compiled, output, geometry_format = compile_geometry(graph, ident, descriptors)
+        return WorkflowPlan(compiled, output, None, tuple(uploads), geometry_format)
     compiled, output, profile = compile_workflow_profile(graph, ident, media=descriptors, policy=POLICY)
     if not {n for n, _, _ in uploads} <= {value for node in compiled.values() for key, value in node['inputs'].items()
                                          if key in ('file', 'image') and isinstance(value, str)}:

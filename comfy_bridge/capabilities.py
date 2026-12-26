@@ -9,7 +9,7 @@ from .common import NODES, BridgeError, object_json
 HEADER = 'X-Comfy-Bridge-Capabilities'
 SCHEMA = '1'
 MODEL_FOLDERS = frozenset({
-    'audio_encoders', 'checkpoints', 'clip', 'clip_vision', 'controlnet', 'diffusion_models',
+    'audio_encoders', 'background_removal', 'checkpoints', 'clip', 'clip_vision', 'controlnet', 'diffusion_models',
     'geometry_estimation', 'latent_upscale_models', 'loras', 'mlx', 'sam', 'sam2', 'text_encoders',
     'unet', 'upscale_models', 'vae', 'vae_approx', 'video_models',
 })

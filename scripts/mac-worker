@@ -22,4 +22,5 @@ exec caffeinate -i python -m comfy_bridge worker \
     --models-dir "$HOME/ComfyUI-local/models" \
     --custom-nodes-dir "$HOME/ComfyUI-local/custom_nodes" \
     --reload-dependency-catalog \
-    --dependency-catalog "$catalog"
+    --dependency-catalog "$catalog" \
+    "$@"

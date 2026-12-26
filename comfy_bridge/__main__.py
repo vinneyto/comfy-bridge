@@ -129,6 +129,9 @@ def build_workflow_submit(ident, graph_path, binds):
 
 
 def save_asset(result, path):
+    from .common import GEOMETRY_FORMATS
+    from .geometry_assets import validate_geometry_asset
+
     data = result.get("data")
     if not isinstance(data, str):
         raise BridgeError("relay did not return an asset")
@@ -138,7 +141,12 @@ def save_asset(result, path):
         raise BridgeError("relay returned invalid base64") from None
     if not image or len(image) > MAX_ASSET:
         raise BridgeError("asset size is invalid")
-    if result.get("format") == "mp4":
+    fmt = result.get("format")
+    if isinstance(fmt, str) and fmt in GEOMETRY_FORMATS:
+        if Path(path).suffix.lower() != f'.{fmt}':
+            raise BridgeError(f"3D output requires a .{fmt} filename")
+        write_new(path, validate_geometry_asset(image, fmt))
+    elif fmt == "mp4":
         if Path(path).suffix.lower() != '.mp4':
             raise BridgeError("video output requires an .mp4 filename")
         write_new(path, clean_mp4(image, profile=workflow_video_profile(clip_info(image))))
@@ -242,7 +250,7 @@ async def run(args):
                                   reload_catalog=args.reload_dependency_catalog,
                                   allow_runtime_models=args.allow_runtime_models) if enabled else None
             worker = Worker(args.comfy, http, installer=installer, video_enabled=args.enable_vace,
-                            workflow_enabled=args.enable_workflow_submit)
+                            workflow_enabled=args.enable_workflow_submit, geometry_enabled=args.enable_geometry)
             base = origin(args.relay or (LOCAL_RELAY if args.token_file else RELAY))
             await worker.probe()
             try:
@@ -360,6 +368,7 @@ def parser():
     worker.add_argument("--custom-nodes-dir", type=Path, help="local ComfyUI custom_nodes root")
     worker.add_argument("--enable-vace", action="store_true", help="opt in to the fixed short Wan VACE video profile")
     worker.add_argument("--enable-workflow-submit", action="store_true", help="opt in to reviewed declarative workflow graphs")
+    worker.add_argument("--enable-geometry", action="store_true", help="opt in to reviewed single-image GLB/SPZ workflows (requires --enable-workflow-submit)")
     inspect = sub.add_parser("inspect", help="read local ComfyUI capabilities without a relay or token")
     inspect.add_argument("--comfy", default=LOCAL_COMFY)
     ctl = sub.add_parser("ctl", help="send an operator command")
